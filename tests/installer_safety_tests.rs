@@ -529,7 +529,11 @@ fn cab_refuses_preexisting_file_symlink_at_target_path() {
         error.to_string().to_lowercase().contains("reparse point"),
         "expected a reparse-point refusal, got: {error}"
     );
-    assert_eq!(before_tree, tree(&fx.target), "target tree changed on refusal");
+    assert_eq!(
+        before_tree,
+        tree(&fx.target),
+        "target tree changed on refusal"
+    );
     assert_eq!(fs::read(&target_file).unwrap(), before_bytes);
     assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
 }
@@ -587,7 +591,11 @@ fn cab_refuses_preexisting_file_symlink_at_target_path() {
         error.to_string().to_lowercase().contains("reparse point"),
         "expected a reparse-point refusal, got: {error}"
     );
-    assert_eq!(before_tree, tree(&fx.target), "target tree changed on refusal");
+    assert_eq!(
+        before_tree,
+        tree(&fx.target),
+        "target tree changed on refusal"
+    );
     assert_eq!(fs::read(&target_file).unwrap(), before_bytes);
     assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
 }
