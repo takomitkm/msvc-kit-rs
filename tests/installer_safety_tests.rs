@@ -465,3 +465,129 @@ fn cab_benign_extraction_still_works() {
         b"payload"
     );
 }
+
+// ---------- pre-existing staging boundary links (must not be followed) ----
+
+#[cfg(windows)]
+#[test]
+fn zip_refuses_preexisting_junction_in_target_tree() {
+    let fx = Fixture::new("junction.vsix");
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let junction = fx.target.join("linked");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&outside)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !status.is_ok_and(|s| s.success()) {
+        eprintln!("junction integration test skipped: mklink /J unavailable");
+        return;
+    }
+    make_zip(&fx.archive, &[file_entry("linked/safe.txt", b"payload")]);
+    let before = tree(&fx.target);
+    let sentinel = outside.join("sentinel.txt");
+    fs::write(&sentinel, b"do not touch").unwrap();
+
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(msvc_kit::installer::extract_vsix(&fx.archive, &fx.target));
+    let error = result.expect_err("extraction through a junction must be refused");
+    assert!(
+        error.to_string().to_lowercase().contains("reparse point"),
+        "expected a reparse-point refusal, got: {error}"
+    );
+    assert_eq!(before, tree(&fx.target), "target tree changed on refusal");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
+}
+
+#[cfg(windows)]
+#[test]
+fn cab_refuses_preexisting_file_symlink_at_target_path() {
+    let fx = Fixture::new("cab-link.cab");
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let sentinel = outside.join("sentinel.txt");
+    fs::write(&sentinel, b"do not touch").unwrap();
+    fs::create_dir_all(&fx.target).unwrap();
+    let target_file = fx.target.join("linked.txt");
+    if std::os::windows::fs::symlink_file(&sentinel, &target_file).is_err() {
+        eprintln!("file symlink test skipped: symlink creation unavailable");
+        return;
+    }
+    make_cab(&fx.archive, &[("linked.txt", b"payload")]);
+    let before_tree = tree(&fx.target);
+    let before_bytes = fs::read(&target_file).unwrap();
+
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(msvc_kit::installer::extract_cab(&fx.archive, &fx.target));
+    let error = result.expect_err("CAB extraction through a symlink must be refused");
+    assert!(
+        error.to_string().to_lowercase().contains("reparse point"),
+        "expected a reparse-point refusal, got: {error}"
+    );
+    assert_eq!(before_tree, tree(&fx.target), "target tree changed on refusal");
+    assert_eq!(fs::read(&target_file).unwrap(), before_bytes);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn zip_refuses_preexisting_symlink_in_target_tree() {
+    use std::os::unix::fs::symlink;
+
+    let fx = Fixture::new("symlink.vsix");
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&fx.target).unwrap();
+    let link = fx.target.join("linked");
+    symlink(&outside, &link).unwrap();
+    let sentinel = outside.join("sentinel.txt");
+    fs::write(&sentinel, b"do not touch").unwrap();
+    make_zip(&fx.archive, &[file_entry("linked/safe.txt", b"payload")]);
+    let before = tree(&fx.target);
+
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(msvc_kit::installer::extract_vsix(&fx.archive, &fx.target));
+    let error = result.expect_err("extraction through a symlink must be refused");
+    assert!(
+        error.to_string().to_lowercase().contains("reparse point"),
+        "expected a reparse-point refusal, got: {error}"
+    );
+    assert_eq!(before, tree(&fx.target), "target tree changed on refusal");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn cab_refuses_preexisting_file_symlink_at_target_path() {
+    use std::os::unix::fs::symlink;
+
+    let fx = Fixture::new("cab-link.cab");
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let sentinel = outside.join("sentinel.txt");
+    fs::write(&sentinel, b"do not touch").unwrap();
+    fs::create_dir_all(&fx.target).unwrap();
+    let target_file = fx.target.join("linked.txt");
+    symlink(&sentinel, &target_file).unwrap();
+    make_cab(&fx.archive, &[("linked.txt", b"payload")]);
+    let before_tree = tree(&fx.target);
+    let before_bytes = fs::read(&target_file).unwrap();
+
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(msvc_kit::installer::extract_cab(&fx.archive, &fx.target));
+    let error = result.expect_err("CAB extraction through a symlink must be refused");
+    assert!(
+        error.to_string().to_lowercase().contains("reparse point"),
+        "expected a reparse-point refusal, got: {error}"
+    );
+    assert_eq!(before_tree, tree(&fx.target), "target tree changed on refusal");
+    assert_eq!(fs::read(&target_file).unwrap(), before_bytes);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
+}
