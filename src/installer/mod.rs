@@ -1,6 +1,7 @@
 //! Installation and extraction functionality
 
 mod extractor;
+mod path_safety;
 
 use futures::{stream, StreamExt};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
