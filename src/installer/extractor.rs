@@ -197,9 +197,12 @@ fn extract_vsix_sync(vsix_path: &Path, target_dir: &Path, show_progress: bool) -
     // target tree untouched, and duplicate collision keys are resolved
     // upfront: equal bytes deduplicate, differing bytes are a hard conflict.
     // (Byte-identical duplicate names are already refused by the zip reader.)
+    // Keep one archive handle for both passes: pass 2 reads by the same
+    // indices that were validated here, so a changed file cannot swap in a
+    // different entry between validation and write.
+    let file = File::open(vsix_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
     let (total_bytes, planned_dirs, planned_files) = {
-        let file = File::open(vsix_path)?;
-        let mut archive = zip::ZipArchive::new(file)?;
         let mut total = 0u64;
         let mut occupancy = PathOccupancy::default();
         let mut seen: HashMap<String, (String, String)> = HashMap::new();
@@ -295,11 +298,9 @@ fn extract_vsix_sync(vsix_path: &Path, target_dir: &Path, show_progress: bool) -
         None
     };
 
-    // Pass 2: write. Only entries that survived pass-1 deduplication remain,
-    // so every write is a first occurrence and nothing is overwritten.
-    let file = File::open(vsix_path)?;
-    let mut archive = zip::ZipArchive::new(file)?;
-
+    // Pass 2: write using the same archive handle and validated indices.
+    // Only entries that survived pass-1 deduplication remain, so every write
+    // is a first occurrence and nothing is overwritten.
     for safe in &planned_dirs {
         let out_path = target_dir.join(safe.to_path_buf());
         // G-6 (R7): refuse to create a directory through a pre-existing
