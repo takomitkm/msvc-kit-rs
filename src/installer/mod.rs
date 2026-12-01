@@ -75,6 +75,25 @@ pub(crate) async fn probe_extraction_marker(
     })
 }
 
+/// Persist a v2 marker after a successful extraction. Failure only costs a
+/// re-extraction next run, never a false skip.
+pub(crate) async fn persist_extraction_marker(
+    marker_path: PathBuf,
+    source_sha256: String,
+    source_name: String,
+) -> Result<()> {
+    let marker = ExtractionMarker {
+        schema: EXTRACTION_MARKER_SCHEMA.to_string(),
+        source_sha256,
+        source_name,
+    };
+    let bytes = serde_json::to_vec(&marker)?;
+    tokio::task::spawn_blocking(move || crate::storage::atomic_write(&marker_path, &bytes))
+        .await
+        .map_err(|error| crate::error::MsvcKitError::Other(error.to_string()))??;
+    Ok(())
+}
+
 const SDK_OPTIONAL_MSI_SKIP_PATTERNS: &[&str] = &["application verifier", "winrt intellisense"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

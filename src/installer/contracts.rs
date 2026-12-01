@@ -1,7 +1,6 @@
 //! Minimal internal data contracts for the install pipeline (spec 03 §3).
 //!
-//! The install plan document lives in [`super::plan`] and is public (the CLI
-//! plans and applies it). These documents are internal for now
+//! The install plan document is public (the CLI plans and applies it). These documents are internal for now
 //! (`pub(crate)`): they give P03+ a stable serialization target without yet
 //! committing the public library API to evolving shapes. They land ahead of
 //! their consumers (transaction and ownership code lands in P03), so the
