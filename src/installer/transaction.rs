@@ -536,19 +536,28 @@ pub struct Transaction {
     /// Ownership entries added by this transaction (path -> entry), for
     /// rollback bookkeeping.
     ownership_added: HashMap<String, OwnershipEntry>,
+    /// Held for the transaction lifetime so concurrent installers, bundle,
+    /// clean and recovery on the same root serialize.
+    _root_lock: Option<crate::toolchain_lock::RootLock>,
 }
 
 impl Transaction {
     /// Begin a new transaction after verifying no unresolved state blocks it.
     ///
-    /// Callers must hold the install root lock; `recover_pending` must have
+    /// This acquires the install root lock itself; `recover_pending` must have
     /// been run (this constructor re-checks for `needs_recovery` markers).
     pub fn begin(root: &Path, plan_id: &str, faults: FaultHook) -> Result<Self> {
         // P1: establish a verified directory chain before *any* read or
         // write. A junction/symlink at `.msvc-kit` or `transactions` would
-        // otherwise redirect journal creation outside the install root.
+        // otherwise redirect journal creation outside the install root. This
+        // must run before the lock file (under `.msvc-kit`) is created.
         let ms_kit = ensure_safe_directory(root, Path::new(".msvc-kit"))?;
         let tx_root = ensure_safe_directory(&ms_kit, Path::new(TRANSACTIONS_DIR))?;
+        // Unified lock protocol: hold the per-root installation lock for the
+        // whole transaction so concurrent installers, bundle, clean and
+        // recovery cannot interleave. The control directory is already proven
+        // to be a real directory, so the lock file cannot escape the root.
+        let root_lock = crate::toolchain_lock::lock_installation(root)?;
         // Refuse to start when any transaction is in needs-recovery. Entries
         // are checked with symlink_metadata and never followed; an entry that
         // is not a real directory is an unsafe workspace and refused.
@@ -619,6 +628,7 @@ impl Transaction {
             state: TransactionState::Created,
             faults,
             ownership_added: HashMap::new(),
+            _root_lock: Some(root_lock),
         };
         tx.append_line(&JournalLine {
             line_type: "header".to_string(),
@@ -1719,6 +1729,10 @@ fn compute_file_hash_sync(path: &Path) -> Result<String> {
 /// - Needs-recovery transactions: reported, never touched (until their
 ///   marker is removed by an explicit user decision).
 pub async fn recover_pending(root: &Path) -> Result<RecoveryReport> {
+    // Serialize recovery with installers on the same root. This is a
+    // separate short-lived acquisition; callers must not hold a Transaction
+    // for the same root while calling this.
+    let _root_lock = crate::toolchain_lock::lock_installation(root)?;
     let mut report = RecoveryReport::default();
     let tx_root = transactions_dir(root);
     let Some(tx_root_meta) = real_dir_or_file(&tx_root)? else {
@@ -1819,6 +1833,8 @@ pub async fn recover_pending(root: &Path) -> Result<RecoveryReport> {
             state: TransactionState::Committing,
             faults: FaultHook::none(),
             ownership_added: HashMap::new(),
+            // recover_pending already holds the root lock for this root.
+            _root_lock: None,
         };
         match tx.rollback_inner().await {
             Ok(()) => {
