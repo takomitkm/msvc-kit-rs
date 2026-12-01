@@ -825,8 +825,7 @@ impl Transaction {
                     )));
                 }
             }
-            let probe = super::probe_extraction_marker(&marker_dir, payload).await?;
-            if probe.valid {
+            if super::probe_extraction_marker(&marker_dir, payload).await? {
                 skipped_via_marker = true;
                 continue;
             }
@@ -836,26 +835,6 @@ impl Transaction {
                 super::inner_progress_enabled(),
             )
             .await?;
-            // Record a content-identity marker so a later run can skip this
-            // exact archive. A write failure only costs a re-extraction.
-            let source_name = payload
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-            if let Err(error) = super::persist_extraction_marker(
-                probe.path.clone(),
-                probe.source_sha256.clone(),
-                source_name,
-            )
-            .await
-            {
-                tracing::warn!(
-                    "Failed to write extraction marker for {:?}: {}",
-                    payload,
-                    error
-                );
-            }
             extracted_any = true;
         }
 
