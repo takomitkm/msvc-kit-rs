@@ -68,7 +68,11 @@ pub(crate) async fn probe_extraction_marker(
         }),
         Err(_) => false,
     };
-    Ok(ExtractionMarkerProbe { path, source_sha256, valid })
+    Ok(ExtractionMarkerProbe {
+        path,
+        source_sha256,
+        valid,
+    })
 }
 
 const SDK_OPTIONAL_MSI_SKIP_PATTERNS: &[&str] = &["application verifier", "winrt intellisense"];
