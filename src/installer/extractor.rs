@@ -463,11 +463,7 @@ fn extract_msi_sync(msi_path: &Path, target_dir: &Path, show_progress: bool) -> 
                 pb.abandon_with_message(format!("msiexec failed: {}", file_name));
             }
             return Err(MsvcKitError::Other(format_msiexec_failure(
-                status,
-                &file_name,
-                msi_path,
-                target_dir,
-                &log_path,
+                status, &file_name, msi_path, target_dir, &log_path,
             )));
         }
     }
