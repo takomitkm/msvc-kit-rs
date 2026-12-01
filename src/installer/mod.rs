@@ -1,7 +1,9 @@
 //! Installation and extraction functionality
 
+mod contracts;
 mod extractor;
 mod path_safety;
+pub mod transaction;
 
 use futures::{stream, StreamExt};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
@@ -16,11 +18,58 @@ use crate::constants::{extraction as ext_const, progress as progress_const};
 use crate::error::Result;
 use crate::version::Architecture;
 
+pub use contracts::{InstalledFileEntry, InstalledManifest, INSTALLED_MANIFEST_SCHEMA};
 pub use extractor::{extract_cab, extract_msi, extract_vsix, get_extractor};
 use extractor::{
     extract_cab_with_progress, extract_msi_with_progress, extract_vsix_with_progress,
     inner_progress_enabled,
 };
+
+/// Extraction marker schema. A v2 marker records the SHA256 of the source
+/// archive it was produced from, so a marker hit is tied to the exact bytes
+/// that were extracted instead of to mutable metadata.
+pub(crate) const EXTRACTION_MARKER_SCHEMA: &str = "msvc-kit.extraction-marker.v2";
+
+/// Content of a v2 extraction marker file.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ExtractionMarker {
+    pub schema: String,
+    pub source_sha256: String,
+    pub source_name: String,
+}
+
+pub(crate) struct ExtractionMarkerProbe {
+    pub path: PathBuf,
+    pub source_sha256: String,
+    pub valid: bool,
+}
+
+/// Compute the v2 marker path and whether it proves this exact archive was extracted.
+pub(crate) async fn probe_extraction_marker(
+    marker_dir: &Path,
+    file: &Path,
+) -> Result<ExtractionMarkerProbe> {
+    let name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let source_sha256 = crate::downloader::hash::compute_file_hash(file).await?;
+    let mut hasher = Sha256::new();
+    hasher.update(source_sha256.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(name.as_bytes());
+    let fingerprint = hex::encode(hasher.finalize());
+    let path = marker_dir.join(format!("{}-v2-{}.done", name, &fingerprint[..16]));
+    let valid = match tokio::fs::read(&path).await {
+        Ok(bytes) => serde_json::from_slice::<ExtractionMarker>(&bytes).is_ok_and(|marker| {
+            marker.schema == EXTRACTION_MARKER_SCHEMA
+                && marker.source_sha256.eq_ignore_ascii_case(&source_sha256)
+        }),
+        Err(_) => false,
+    };
+    Ok(ExtractionMarkerProbe { path, source_sha256, valid })
+}
 
 const SDK_OPTIONAL_MSI_SKIP_PATTERNS: &[&str] = &["application verifier", "winrt intellisense"];
 
