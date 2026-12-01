@@ -98,21 +98,39 @@ fn msiexec_path_arg(path: &Path) -> String {
     selected.to_string_lossy().replace('/', "\\")
 }
 
+/// Build the exact `msiexec` argument vector for administrative extraction.
+///
+/// One `TARGETDIR=` prefix and a verbose log are mandatory: a double prefix
+/// fails with Error 1606 and a missing log hides MAX_PATH failures.
+#[cfg(windows)]
+fn msiexec_args(msi_path: &Path, target_dir: &Path, log_path: &Path) -> Vec<String> {
+    vec![
+        "/a".to_string(),
+        msiexec_path_arg(msi_path),
+        "/qn".to_string(),
+        format!("TARGETDIR={}", msiexec_path_arg(target_dir)),
+        "/L*V".to_string(),
+        msiexec_path_arg(log_path),
+    ]
+}
+
 #[cfg(windows)]
 fn format_msiexec_failure(
     status: std::process::ExitStatus,
     file_name: &str,
     msi_path: &Path,
     target_dir: &Path,
+    log_path: &Path,
 ) -> String {
     let code = status.code();
     let mut message = format!(
-        "msiexec failed with status: {} for {}\n{}\nSource MSI: {}\nTarget directory: {}",
+        "msiexec failed with status: {} for {}\n{}\nSource MSI: {}\nTarget directory: {}\nVerbose log: {}",
         status,
         file_name,
         explain_windows_installer_code(code),
         msi_path.display(),
-        target_dir.display()
+        target_dir.display(),
+        log_path.display()
     );
 
     match code {
@@ -399,16 +417,14 @@ fn extract_msi_sync(msi_path: &Path, target_dir: &Path, show_progress: bool) -> 
     {
         use std::process::Command;
 
-        let msi_path_str = msiexec_path_arg(msi_path);
-        let target_dir_str = format!("TARGETDIR={}", msiexec_path_arg(target_dir));
+        let log_path = msi_path.with_file_name(format!("msvc-kit-{file_name}.log"));
+        let args = msiexec_args(msi_path, target_dir, &log_path);
 
         // Retry loop for handling error 1618 (another installation in progress)
         // This can happen if system Windows Installer is busy with other operations
         let mut last_error = None;
         for attempt in 1..=MSI_MAX_RETRIES {
-            let status = Command::new("msiexec")
-                .args(["/a", &msi_path_str, "/qn", &target_dir_str])
-                .status()?;
+            let status = Command::new("msiexec").args(&args).status()?;
 
             if status.success() {
                 if let Some(pb) = pb {
@@ -447,7 +463,11 @@ fn extract_msi_sync(msi_path: &Path, target_dir: &Path, show_progress: bool) -> 
                 pb.abandon_with_message(format!("msiexec failed: {}", file_name));
             }
             return Err(MsvcKitError::Other(format_msiexec_failure(
-                status, &file_name, msi_path, target_dir,
+                status,
+                &file_name,
+                msi_path,
+                target_dir,
+                &log_path,
             )));
         }
     }
@@ -684,6 +704,24 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn test_msiexec_args_are_administrative_with_verbose_log() {
+        let msi = Path::new("C:/downloads/sdk/fixture.msi");
+        let target = Path::new("C:/msvc-kit/target");
+        let log = Path::new("C:/downloads/sdk/msvc-kit-fixture.msi.log");
+        let args = msiexec_args(msi, target, log);
+        assert_eq!(args.len(), 6);
+        assert_eq!(args[0], "/a");
+        assert_eq!(args[2], "/qn");
+        assert_eq!(args[3], format!("TARGETDIR={}", msiexec_path_arg(target)));
+        assert!(!args[3].contains("TARGETDIR=TARGETDIR="));
+        assert_eq!(args[4], "/L*V");
+        assert_eq!(args[5], msiexec_path_arg(log));
+        assert!(!args.iter().any(|a| a == "/i"));
+        assert!(!args.iter().any(|a| a.contains("runas")));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn test_msiexec_path_arg_returns_existing_path() {
         let temp = TempDir::new().unwrap();
         let selected = msiexec_path_arg(temp.path());
@@ -747,6 +785,7 @@ mod tests {
                 "C:/msvc-kit/downloads/sdk/Installers/WinRT Intellisense UAP - en-us-x86_en-us.msi",
             ),
             Path::new("C:/msvc-kit"),
+            Path::new("C:/msvc-kit/msvc-kit-winrt.log"),
         );
         assert!(message_1603.contains("1603"));
         assert!(message_1603.contains("shorter --target-dir"));
@@ -762,6 +801,7 @@ mod tests {
             "Application Verifier arm64 External Package (DesktopEditions)-arm64_en-us.msi",
             Path::new("C:/msvc-kit/downloads/sdk/Installers/Application Verifier arm64 External Package (DesktopEditions)-arm64_en-us.msi"),
             Path::new("C:/msvc-kit"),
+            Path::new("C:/msvc-kit/msvc-kit-appver.log"),
         );
         assert!(message_1619.contains("1619"));
         assert!(message_1619.contains("downloads/sdk cache"));
