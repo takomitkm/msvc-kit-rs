@@ -40,6 +40,8 @@ struct PayloadResult {
     path: PathBuf,
     transferred: u64,
     outcome: PayloadOutcome,
+    /// Verified SHA256 of the published bytes (official digest when present).
+    sha256: Option<String>,
 }
 
 impl CommonDownloader {
@@ -102,6 +104,22 @@ impl CommonDownloader {
         download_dir: &Path,
         component_name: &str,
     ) -> Result<Vec<PathBuf>> {
+        let (files, _digests) = self
+            .download_packages_with_digests(packages, download_dir, component_name)
+            .await?;
+        Ok(files)
+    }
+
+    /// Like [`Self::download_packages`] but also returns the verified SHA256
+    /// of each published payload keyed by its absolute path. The installer
+    /// uses this to pass official digests into the transaction without
+    /// widening the public `InstallInfo` shape.
+    pub(crate) async fn download_packages_with_digests(
+        &self,
+        packages: &[Package],
+        download_dir: &Path,
+        component_name: &str,
+    ) -> Result<(Vec<PathBuf>, std::collections::HashMap<PathBuf, String>)> {
         let mut all_payloads: Vec<PackagePayload> = Vec::new();
         for payload in packages.iter().flat_map(|package| &package.payloads) {
             payload_path(download_dir, &payload.file_name)?;
@@ -152,6 +170,8 @@ impl CommonDownloader {
         let mut current_concurrency = max_concurrency;
 
         let mut downloaded_files = Vec::with_capacity(all_payloads.len());
+        let mut digests: std::collections::HashMap<PathBuf, String> =
+            std::collections::HashMap::new();
         let mut index_pos = 0;
 
         // Track consecutive low-throughput batches for smarter adaptation
@@ -200,6 +220,9 @@ impl CommonDownloader {
                             }
                         }
 
+                        if let Some(hash) = r.sha256.clone() {
+                            digests.insert(r.path.clone(), hash);
+                        }
                         downloaded_files.push(r.path);
                         batch_bytes += r.transferred;
                     }
@@ -254,7 +277,7 @@ impl CommonDownloader {
             skipped.load(Ordering::Relaxed),
         );
 
-        Ok(downloaded_files)
+        Ok((downloaded_files, digests))
     }
 }
 
@@ -394,7 +417,7 @@ async fn download_single_payload_with_handler(
         index
             .write()
             .await
-            .mark_completed(payload, file_path.clone(), Some(hash))
+            .mark_completed(payload, file_path.clone(), Some(hash.clone()))
             .await?;
         progress.on_progress(payload.size);
         progress.on_file_complete(&payload.file_name, "cached");
@@ -402,6 +425,7 @@ async fn download_single_payload_with_handler(
             path: file_path,
             transferred: 0,
             outcome: PayloadOutcome::Skipped,
+            sha256: Some(hash),
         });
     }
     progress.on_file_start(&payload.file_name, payload.size);
@@ -411,13 +435,14 @@ async fn download_single_payload_with_handler(
     index
         .write()
         .await
-        .mark_completed(payload, file_path.clone(), Some(hash))
+        .mark_completed(payload, file_path.clone(), Some(hash.clone()))
         .await?;
     progress.on_file_complete(&payload.file_name, "downloaded");
     Ok(PayloadResult {
         path: file_path,
         transferred: actual_size,
         outcome: PayloadOutcome::Downloaded,
+        sha256: Some(hash),
     })
 }
 

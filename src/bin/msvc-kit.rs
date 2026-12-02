@@ -800,12 +800,17 @@ async fn main() -> anyhow::Result<()> {
 
             if !no_msvc {
                 println!("Downloading MSVC compiler...");
-                let mut msvc_info = download_msvc(&options).await?;
+                let (mut msvc_info, msvc_digests) =
+                    msvc_kit::downloader::download_msvc_with_digests(&options).await?;
                 if let Some(lock) = &locked {
                     lock.verify_download(&msvc_info).await?;
                 }
                 println!("Extracting MSVC packages...");
-                msvc_kit::extract_and_finalize_msvc(&mut msvc_info).await?;
+                msvc_kit::installer::extract_and_finalize_msvc_with_digests(
+                    &mut msvc_info,
+                    &msvc_digests,
+                )
+                .await?;
                 if request.msvc_version.as_ref().is_some_and(|version| {
                     version.split('.').count() >= 3 && *version != msvc_info.version
                 }) {
@@ -840,12 +845,14 @@ async fn main() -> anyhow::Result<()> {
 
             if !no_sdk {
                 println!("\nDownloading Windows SDK...");
-                let sdk_info = download_sdk(&options).await?;
+                let (sdk_info, sdk_digests) =
+                    msvc_kit::downloader::download_sdk_with_digests(&options).await?;
                 if let Some(lock) = &locked {
                     lock.verify_download(&sdk_info).await?;
                 }
                 println!("Extracting SDK packages...");
-                msvc_kit::extract_and_finalize_sdk(&sdk_info).await?;
+                msvc_kit::installer::extract_and_finalize_sdk_with_digests(&sdk_info, &sdk_digests)
+                    .await?;
                 record_installation(
                     &sdk_info,
                     &target_dir,
