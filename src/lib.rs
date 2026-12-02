@@ -116,6 +116,7 @@ pub use downloader::{
 };
 pub use env::{get_env_vars, setup_environment, MsvcEnvironment, ToolPaths};
 pub use error::{MsvcKitError, Result};
+pub use installer::cas::{BlobPins, BlobSourceRef, BlobStore, GcReport, ImportOutcome};
 pub use installer::resolver::{
     BuildProfile, BuildProfileDocument, DependencySpec, ResolvedPackage, ResolvedToolchain,
     ResolverError,
