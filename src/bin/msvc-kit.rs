@@ -449,6 +449,57 @@ enum Commands {
     },
 
     /// Check required tools, headers and libraries without installing anything
+    /// Create a machine-readable install plan without downloading payloads
+    Plan {
+        /// MSVC version to plan (default: latest)
+        #[arg(long)]
+        msvc_version: Option<String>,
+
+        /// Windows SDK version to plan (default: latest)
+        #[arg(long)]
+        sdk_version: Option<String>,
+
+        /// Target directory for installation
+        #[arg(short = 't', long, visible_short_alias = 'd', visible_alias = "dir")]
+        target: Option<PathBuf>,
+
+        /// Target architecture (x64, x86, arm64)
+        #[arg(short, long)]
+        arch: Option<String>,
+
+        /// Compiler host architecture (default: current machine)
+        #[arg(long)]
+        host_arch: Option<String>,
+
+        /// Skip MSVC planning
+        #[arg(long)]
+        no_msvc: bool,
+
+        /// Skip Windows SDK planning
+        #[arg(long)]
+        no_sdk: bool,
+
+        /// Include optional MSVC components (spectre, mfc, atl, asan, uwp, custom:<pattern>)
+        #[arg(long = "include-component", value_name = "COMPONENT")]
+        include_components: Vec<String>,
+
+        /// Exclude packages matching pattern (case-insensitive substring match)
+        #[arg(long = "exclude-pattern", value_name = "PATTERN")]
+        exclude_patterns: Vec<String>,
+
+        /// Visual Studio channel to discover packages from (18/2026/17/2022, default: auto)
+        #[arg(long)]
+        vs_channel: Option<String>,
+
+        /// Output format: text or json
+        #[arg(long, default_value = "text")]
+        format: String,
+
+        /// Write the plan JSON to this path instead of stdout
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
     Doctor {
         #[command(flatten)]
         selection: ToolchainArgs,
@@ -1549,6 +1600,90 @@ async fn main() -> anyhow::Result<()> {
                 _ => {
                     for (key, value) in &vars {
                         println!("{}={}", key, value);
+                    }
+                }
+            }
+        }
+
+        Commands::Plan {
+            msvc_version,
+            sdk_version,
+            target,
+            arch,
+            host_arch,
+            no_msvc,
+            no_sdk,
+            include_components,
+            exclude_patterns,
+            vs_channel,
+            format,
+            output,
+        } => {
+            let target_dir = target.unwrap_or_else(|| config.install_dir.clone());
+            let host_arch = host_arch
+                .as_ref()
+                .map(|arch| arch.parse::<Architecture>())
+                .transpose()
+                .map_err(anyhow::Error::msg)?;
+            let arch = arch
+                .as_ref()
+                .map(|arch| arch.parse::<Architecture>())
+                .transpose()
+                .map_err(anyhow::Error::msg)?
+                .unwrap_or(config.default_arch);
+            let components = include_components
+                .iter()
+                .filter_map(|s| s.parse::<MsvcComponent>().ok())
+                .collect();
+            let plan_options = msvc_kit::PlanOptions {
+                msvc_version: msvc_version.or_else(|| config.default_msvc_version.clone()),
+                sdk_version: sdk_version.or_else(|| config.default_sdk_version.clone()),
+                target_dir: target_dir.clone(),
+                arch,
+                host_arch,
+                vs_channel: resolve_vs_channel(vs_channel, &config)?,
+                include_components: components,
+                exclude_patterns,
+                manifest_cache_dir: config.manifest_cache_dir(),
+                include_msvc: !no_msvc,
+                include_sdk: !no_sdk,
+            };
+            // Box the plan future: its state machine is large and the main
+            // async block lives on a small Windows main-thread stack.
+            let plan = Box::pin(msvc_kit::create_install_plan(&plan_options)).await?;
+            if !plan.blocking_conflicts.is_empty() {
+                eprintln!(
+                    "The plan has {} blocking conflict(s):",
+                    plan.blocking_conflicts.len()
+                );
+                for conflict in &plan.blocking_conflicts {
+                    eprintln!("  - {conflict}");
+                }
+            }
+            match format.as_str() {
+                "json" => {
+                    let text = serde_json::to_string_pretty(&plan)?;
+                    if let Some(out) = &output {
+                        std::fs::write(out, text)?;
+                        eprintln!("Plan written to {}", out.display());
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                _ => {
+                    if let Some(out) = &output {
+                        let text = serde_json::to_string_pretty(&plan)?;
+                        std::fs::write(out, text)?;
+                        println!("Plan written to {}", out.display());
+                    }
+                    println!("{}", plan.summarize());
+                    println!("plan_id: {}", plan.plan_id);
+                    println!("target: {}", plan.observations.target_root);
+                    for warning in &plan.warnings {
+                        println!("warning: {warning}");
+                    }
+                    for conflict in &plan.blocking_conflicts {
+                        println!("conflict: {conflict}");
                     }
                 }
             }
