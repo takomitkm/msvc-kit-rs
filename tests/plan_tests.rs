@@ -591,3 +591,96 @@ async fn downloaded_payloads_match_the_plan_pins() {
     let result = verify_downloaded_against_plan("msvc", &info.downloaded_files, &plan).await;
     assert!(result.is_err());
 }
+
+#[tokio::test]
+async fn apply_downloads_pinned_payload_and_installs_through_transaction() {
+    let mut server = mockito::Server::new_async().await;
+    let payload = payload_bytes();
+    let payload_sha = compute_hash(&payload);
+    let vsman = msvc_manifest_body(
+        &format!("{}/payload", server.url()),
+        &payload_sha,
+        payload.len() as u64,
+    );
+    let vsman_sha = compute_hash(vsman.as_bytes());
+    let channel = channel_body(&format!("{}/manifest", server.url()), &vsman_sha);
+    let selector = serve_manifests(
+        &mut server,
+        &channel,
+        &vsman,
+        FetchCounts {
+            channel_full: 2,
+            vsman_full: 1,
+            vsman_304: 1,
+        },
+    )
+    .await;
+    // The payload route now serves the real bytes exactly once (apply fetches).
+    let _payload = server
+        .mock("GET", "/payload")
+        .with_status(200)
+        .with_body(&payload)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let cache = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let plan = create_install_plan(&plan_options(&selector, cache.path(), &target))
+        .await
+        .unwrap();
+    assert!(plan.blocking_conflicts.is_empty());
+
+    let report = msvc_kit::apply_install_plan(&plan, None).await.unwrap();
+    assert_eq!(report.plan_id, plan.plan_id);
+    assert_eq!(report.installed, vec!["msvc".to_string()]);
+    assert_eq!(report.payloads.len(), 1);
+    assert_eq!(report.payloads[0].1, payload_sha);
+    // The payload was extracted into the install root via the transaction.
+    assert!(target.join(PAYLOAD_ENTRY).is_file());
+}
+
+#[tokio::test]
+async fn apply_aborts_when_served_bytes_do_not_match_plan_digest() {
+    let mut server = mockito::Server::new_async().await;
+    let payload = payload_bytes();
+    let payload_sha = compute_hash(&payload);
+    let vsman = msvc_manifest_body(
+        &format!("{}/payload", server.url()),
+        &payload_sha,
+        payload.len() as u64,
+    );
+    let vsman_sha = compute_hash(vsman.as_bytes());
+    let channel = channel_body(&format!("{}/manifest", server.url()), &vsman_sha);
+    let selector = serve_manifests(
+        &mut server,
+        &channel,
+        &vsman,
+        FetchCounts {
+            channel_full: 1,
+            vsman_full: 1,
+            vsman_304: 0,
+        },
+    )
+    .await;
+    // Serve tampered bytes so the digest check fails at download time.
+    let _payload = server
+        .mock("GET", "/payload")
+        .with_status(200)
+        .with_body(b"tampered-bytes")
+        .create_async()
+        .await;
+
+    let cache = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let plan = create_install_plan(&plan_options(&selector, cache.path(), &target))
+        .await
+        .unwrap();
+
+    let result = msvc_kit::apply_install_plan(&plan, None).await;
+    assert!(result.is_err(), "apply must reject tampered payload bytes");
+    // The install root was never mutated.
+    assert!(!target.join(PAYLOAD_ENTRY).exists());
+}

@@ -538,6 +538,13 @@ enum Commands {
         output: Option<PathBuf>,
     },
 
+    /// Apply a recorded install plan by downloading exactly its pinned payloads
+    Apply {
+        /// Path to the plan JSON produced by `msvc-kit plan`
+        #[arg(value_name = "PLAN")]
+        plan: PathBuf,
+    },
+
     Doctor {
         #[command(flatten)]
         selection: ToolchainArgs,
@@ -1794,6 +1801,26 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+        }
+
+        Commands::Apply { plan } => {
+            let document = msvc_kit::load_and_verify_plan(&plan)?;
+            println!("Applying plan {} ...", document.plan_id);
+            if !document.blocking_conflicts.is_empty() {
+                anyhow::bail!(
+                    "plan has {} blocking conflict(s); rerun `msvc-kit plan`",
+                    document.blocking_conflicts.len()
+                );
+            }
+            let report = msvc_kit::apply_install_plan(&document, None).await?;
+            for component in &report.installed {
+                println!("installed {component}");
+            }
+            println!(
+                "Applied plan {} ({} payloads).",
+                report.plan_id,
+                report.payloads.len()
+            );
         }
 
         Commands::Doctor {

@@ -14,7 +14,7 @@ use tokio::{io::AsyncWriteExt, sync::RwLock, time::sleep};
 use tracing::{debug, warn};
 
 use super::hash::compute_file_hash;
-use super::progress::{BoxedProgressHandler, IndicatifProgressHandler};
+use super::progress::{noop_progress_handler, BoxedProgressHandler, IndicatifProgressHandler};
 use super::traits::BoxedCacheManager;
 use super::{DownloadIndex, DownloadOptions, DownloadStatus, IndexEntry, Package, PackagePayload};
 use crate::constants::download as dl_const;
@@ -278,6 +278,47 @@ impl CommonDownloader {
         );
 
         Ok((downloaded_files, digests))
+    }
+
+    /// Download an exact set of payloads pinned by an install plan, verifying
+    /// each against its declared SHA256 and rejecting any payload without a
+    /// digest. This is the apply path: it never re-resolves "latest" and only
+    /// fetches the URLs the plan recorded.
+    pub(crate) async fn download_exact_payloads(
+        &self,
+        payloads: &[PackagePayload],
+        download_dir: &Path,
+        component_name: &str,
+    ) -> Result<(Vec<PathBuf>, std::collections::HashMap<PathBuf, String>)> {
+        for payload in payloads {
+            if payload.sha256.as_ref().is_none_or(|digest| {
+                digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                return Err(MsvcKitError::Config(format!(
+                    "Install plan payload {} has no valid official SHA256",
+                    payload.file_name
+                )));
+            }
+        }
+        let progress = noop_progress_handler();
+        let mut files = Vec::with_capacity(payloads.len());
+        let mut digests = std::collections::HashMap::new();
+        for payload in payloads {
+            let path = payload_path(download_dir, &payload.file_name)?;
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let (hash, _size) =
+                download_file_with_streaming_hash(&self.client, payload, &path, &progress, true)
+                    .await?;
+            digests.insert(path.clone(), hash);
+            files.push(path);
+        }
+        tracing::info!(
+            "Downloaded {} pinned {component_name} payloads",
+            files.len()
+        );
+        Ok((files, digests))
     }
 }
 
