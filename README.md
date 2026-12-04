@@ -248,6 +248,24 @@ msvc-kit clean --all                  # Remove all installed versions
 msvc-kit clean --all --cache          # Also clear download cache
 ```
 
+`clean` is manifest-driven: it removes only recorded files whose bytes still
+match their install-time SHA256. Modified or unrecorded files are kept and
+reported. `--cache` is an explicit, separate deletion of the download cache.
+
+#### Verify and Repair
+
+```bash
+msvc-kit verify                       # Check installed tree against its manifest
+msvc-kit verify --format json         # Machine-readable differences
+msvc-kit repair                       # Replay cached payloads for damaged/missing files
+```
+
+`verify` reports `missing`, `modified` and `extra` files within the selected
+installation's own directory tree and exits non-zero when differences exist.
+`repair` requires the recorded source payloads in the local `downloads/` cache;
+it refuses to run when a payload is absent or does not match its recorded
+digest.
+
 #### Configuration
 
 Config file (Windows): `%APPDATA%\loonghao\msvc-kit\config\config.toml`

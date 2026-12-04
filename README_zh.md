@@ -250,6 +250,21 @@ msvc-kit clean --all                  # 删除所有已安装版本
 msvc-kit clean --all --cache          # 同时清理下载缓存
 ```
 
+`clean` 由安装清单驱动：只删除清单中登记且字节哈希仍与安装时一致的文件；
+被修改过或未登记的文件会保留并报告。`--cache` 是单独、显式的下载缓存清理。
+
+### 校验与修复
+
+```bash
+msvc-kit verify                       # 按安装清单校验已安装文件
+msvc-kit verify --format json         # 机器可读的差异输出
+msvc-kit repair                       # 从缓存重放载荷修复损坏/缺失文件
+```
+
+`verify` 在该选择所属目录树内报告 `missing`、`modified` 与 `extra` 文件，
+发现差异时返回非零退出码。`repair` 要求清单记录的源载荷仍在本地
+`downloads/` 缓存中；载荷缺失或哈希不符时直接拒绝修复。
+
 ### 配置
 
 配置文件位置（Windows）：`%APPDATA%\loonghao\msvc-kit\config\config.toml`
