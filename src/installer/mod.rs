@@ -4,6 +4,7 @@ pub mod cas;
 mod contracts;
 mod extractor;
 pub mod lock_v2;
+pub mod maintenance;
 mod path_safety;
 pub mod plan;
 pub mod pruning;
@@ -78,14 +79,14 @@ pub(crate) async fn probe_extraction_marker(marker_dir: &Path, file: &Path) -> R
 const SDK_OPTIONAL_MSI_SKIP_PATTERNS: &[&str] = &["application verifier", "winrt intellisense"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SdkExtractionAction {
+pub(crate) enum SdkExtractionAction {
     Extract,
     KeepSourceMedia,
     SkipOptional,
     SkipUnsupported,
 }
 
-fn classify_sdk_payload_for_extraction(file: &Path) -> SdkExtractionAction {
+pub(crate) fn classify_sdk_payload_for_extraction(file: &Path) -> SdkExtractionAction {
     let extension = file
         .extension()
         .and_then(|e| e.to_str())
@@ -429,6 +430,14 @@ pub async fn extract_and_finalize_msvc_with_digests(
     let mut staged = tx
         .stage_package("msvc", &info.downloaded_files, digests, |_| true)
         .await?;
+    // Record the selection (full version comes from the staged tree) so the
+    // installed manifest can be verified/cleaned/repaired per selection.
+    tx.set_selection(
+        "msvc",
+        &staged_msvc_version(&staged).unwrap_or_else(|| info.version.clone()),
+        arch.msvc_host_dir(),
+        &arch.to_string(),
+    );
     {
         // §3 R: prune on the staged tree only, with the *selected* full
         // version, explicit host and target. `full` is the default and never
@@ -536,6 +545,12 @@ pub async fn extract_and_finalize_sdk_with_digests(
             )
         })
         .await?;
+    tx.set_selection(
+        "sdk",
+        &info.version,
+        arch.msvc_host_dir(),
+        &arch.to_string(),
+    );
     {
         // §3 R: prune on the staged tree only, with the selected full version
         // and explicit host/target injected from the production context.

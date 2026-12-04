@@ -67,6 +67,36 @@ fn describe_vs_channel(selector: Option<&str>) -> String {
 }
 
 /// Explain why the current configuration file location was chosen
+fn print_clean_report(report: &msvc_kit::installer::maintenance::CleanReport) {
+    println!(
+        "removed {} file(s), {} already missing, {} kept (modified or unowned)",
+        report.removed,
+        report.already_missing,
+        report.kept_modified.len()
+    );
+    if !report.manifests_removed.is_empty() {
+        println!(
+            "retired manifest(s): {}",
+            report.manifests_removed.join(", ")
+        );
+    }
+    for path in &report.kept_modified {
+        println!("kept modified: {path}");
+    }
+    for error in &report.errors {
+        eprintln!("error: {error}");
+    }
+}
+
+fn print_installed_diff(diff: &msvc_kit::installer::lock_v2::InstalledDiff) {
+    use msvc_kit::installer::lock_v2::InstalledDiff;
+    match diff {
+        InstalledDiff::Modified { path } => println!("modified: {path}"),
+        InstalledDiff::Missing { path } => println!("missing:  {path}"),
+        InstalledDiff::Extra { path } => println!("extra:    {path}"),
+    }
+}
+
 fn describe_config_source(config_flag: bool) -> &'static str {
     if config_flag {
         "--config"
@@ -425,6 +455,33 @@ enum Commands {
         /// Also remove downloaded cache
         #[arg(long)]
         cache: bool,
+    },
+
+    /// Verify an installed selection against its manifest
+    #[command(alias = "check")]
+    Verify {
+        /// Installation directory
+        #[arg(short, long)]
+        dir: Option<PathBuf>,
+
+        /// Installed manifest id (default: latest)
+        #[arg(long)]
+        install: Option<String>,
+
+        /// Output format: text or json
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+
+    /// Repair an installed selection from its recorded payloads
+    Repair {
+        /// Installation directory
+        #[arg(short, long)]
+        dir: Option<PathBuf>,
+
+        /// Installed manifest id (default: latest)
+        #[arg(long)]
+        install: Option<String>,
     },
 
     /// Show current configuration
@@ -1106,52 +1163,60 @@ async fn main() -> anyhow::Result<()> {
             cache,
         } => {
             let install_dir = dir.unwrap_or_else(|| config.install_dir.clone());
+            let mut cleaned_any = false;
 
             if all {
-                println!("Removing all installed versions...");
+                let report = msvc_kit::installer::maintenance::clean_installation(
+                    &install_dir,
+                    &msvc_kit::installer::maintenance::CleanSelection::All,
+                )
+                .await?;
+                print_clean_report(&report);
+                cleaned_any = true;
+            }
 
-                if install_dir.exists() {
-                    tokio::fs::remove_dir_all(&install_dir).await?;
-                    println!("Removed {}", install_dir.display());
+            if let Some(version) = msvc_version {
+                let report = msvc_kit::installer::maintenance::clean_installation(
+                    &install_dir,
+                    &msvc_kit::installer::maintenance::CleanSelection::Component {
+                        component: "msvc".to_string(),
+                        version: Some(version.clone()),
+                    },
+                )
+                .await?;
+                if report.removed == 0
+                    && report.already_missing == 0
+                    && report.manifests_removed.is_empty()
+                {
+                    println!("MSVC {version} not found in installed manifests");
                 }
-            } else {
-                if let Some(version) = msvc_version {
-                    let msvc_path = install_dir
-                        .join("VC")
-                        .join("Tools")
-                        .join("MSVC")
-                        .join(&version);
-                    if msvc_path.exists() {
-                        tokio::fs::remove_dir_all(&msvc_path).await?;
-                        println!("Removed MSVC {}", version);
-                    } else {
-                        println!("MSVC {} not found", version);
-                    }
-                }
+                print_clean_report(&report);
+                cleaned_any = true;
+            }
 
-                if let Some(version) = sdk_version {
-                    let sdk_path = install_dir
-                        .join("Windows Kits")
-                        .join("10")
-                        .join("Include")
-                        .join(&version);
-                    if sdk_path.exists() {
-                        // Remove SDK version from all subdirectories
-                        for subdir in ["Include", "Lib", "bin"] {
-                            let path = install_dir
-                                .join("Windows Kits")
-                                .join("10")
-                                .join(subdir)
-                                .join(&version);
-                            if path.exists() {
-                                tokio::fs::remove_dir_all(&path).await?;
-                            }
-                        }
-                        println!("Removed Windows SDK {}", version);
-                    } else {
-                        println!("Windows SDK {} not found", version);
-                    }
+            if let Some(version) = sdk_version {
+                let report = msvc_kit::installer::maintenance::clean_installation(
+                    &install_dir,
+                    &msvc_kit::installer::maintenance::CleanSelection::Component {
+                        component: "sdk".to_string(),
+                        version: Some(version.clone()),
+                    },
+                )
+                .await?;
+                if report.removed == 0
+                    && report.already_missing == 0
+                    && report.manifests_removed.is_empty()
+                {
+                    println!("Windows SDK {version} not found in installed manifests");
                 }
+                print_clean_report(&report);
+                cleaned_any = true;
+            }
+
+            if !cleaned_any && !cache {
+                println!(
+                    "Nothing to clean: pass --all, --msvc-version <v>, --sdk-version <v>, or --cache."
+                );
             }
 
             if cache {
@@ -1159,6 +1224,54 @@ async fn main() -> anyhow::Result<()> {
                 if cache_dir.exists() {
                     tokio::fs::remove_dir_all(&cache_dir).await?;
                     println!("Removed download cache");
+                } else {
+                    println!("Download cache is already absent");
+                }
+            }
+        }
+
+        Commands::Verify {
+            dir,
+            install,
+            format,
+        } => {
+            let install_dir = dir.unwrap_or_else(|| config.install_dir.clone());
+            let diffs = msvc_kit::installer::maintenance::verify_installation(
+                &install_dir,
+                install.as_deref(),
+            )
+            .await?;
+            if format == "json" {
+                println!("{}", serde_json::to_string_pretty(&diffs)?);
+            } else if diffs.is_empty() {
+                println!("verified: no differences");
+            } else {
+                for diff in &diffs {
+                    print_installed_diff(diff);
+                }
+            }
+            if !diffs.is_empty() {
+                anyhow::bail!("verification found {} difference(s)", diffs.len());
+            }
+        }
+
+        Commands::Repair { dir, install } => {
+            let install_dir = dir.unwrap_or_else(|| config.install_dir.clone());
+            let report = msvc_kit::installer::maintenance::repair_installation(
+                &install_dir,
+                install.as_deref(),
+            )
+            .await?;
+            if report.diffs.is_empty() {
+                println!("nothing to repair: installed tree matches its manifest");
+            } else {
+                println!("found {} difference(s)", report.diffs.len());
+                for diff in &report.diffs {
+                    print_installed_diff(diff);
+                }
+                match report.repaired_files {
+                    Some(count) => println!("repaired {count} file(s)"),
+                    None => println!("installation not modified"),
                 }
             }
         }

@@ -40,7 +40,7 @@
 //! path. Do not describe the repeated checks as "closing" TOCTOU: they
 //! narrow the window, they do not eliminate it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -49,9 +49,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::contracts::{
-    InstalledFileEntry, InstalledManifest, JournalEvent, JournalEventKind, OwnershipEntry,
-    OwnershipIndexDocument, TransactionState, INSTALLED_MANIFEST_SCHEMA, OWNERSHIP_INDEX_SCHEMA,
-    TRANSACTION_JOURNAL_SCHEMA,
+    InstalledFileEntry, InstalledManifest, JournalEvent, JournalEventKind, ManifestPayload,
+    ManifestSelection, OwnershipEntry, OwnershipIndexDocument, TransactionState,
+    INSTALLED_MANIFEST_SCHEMA, OWNERSHIP_INDEX_SCHEMA, TRANSACTION_JOURNAL_SCHEMA,
 };
 use crate::downloader::hash::compute_file_hash;
 use crate::error::{MsvcKitError, Result};
@@ -368,6 +368,27 @@ fn official_digest_for(payload: &Path, digests: &HashMap<PathBuf, String>) -> Op
         .map(|(_, digest)| digest.clone())
 }
 
+/// Drop one install's ownership claims after a manifest-driven uninstall.
+///
+/// Paths whose owner list becomes empty are removed from the index, so the
+/// registry never keeps claiming files that were deleted. Files shared with
+/// other selections keep their remaining owners. Errors are propagated: an
+/// uninstall that cannot update the registry must not report success.
+pub(crate) fn drop_owner_entries(root: &Path, install_id: &str) -> Result<()> {
+    let path = ownership_path(root);
+    super::path_safety::check_no_reparse_within(root, &path)?;
+    let Some(_meta) = real_dir_or_file(&path)? else {
+        return Ok(());
+    };
+    let mut document = load_ownership(root)?;
+    for entry in &mut document.entries {
+        entry.owners.retain(|owner| owner != install_id);
+    }
+    document.entries.retain(|entry| !entry.owners.is_empty());
+    let bytes = serde_json::to_vec_pretty(&document)?;
+    atomic_write(&path, &bytes)
+}
+
 /// Load the ownership index, or an empty one when the root predates it.
 fn load_ownership(root: &Path) -> Result<OwnershipIndexDocument> {
     let path = ownership_path(root);
@@ -549,6 +570,15 @@ pub struct Transaction {
     /// Held for the transaction lifetime so concurrent installers, bundle,
     /// clean and recovery on the same root serialize.
     _root_lock: Option<crate::toolchain_lock::RootLock>,
+    /// Component selection this transaction installs, recorded in the
+    /// installed manifest for scoped clean/verify/repair.
+    selection: Option<ManifestSelection>,
+    /// Source payloads staged by this transaction (manifest repair refs).
+    payload_refs: Vec<ManifestPayload>,
+    /// Files explicitly authorized for replacement by an installed manifest
+    /// (a repair run). Without this, only a matching ownership entry allows
+    /// replacing an existing file (see the unowned-conflict rule above).
+    repair_authorized: Option<HashSet<String>>,
 }
 
 impl Drop for Transaction {
@@ -667,6 +697,9 @@ impl Transaction {
             faults,
             ownership_added: HashMap::new(),
             _root_lock: Some(root_lock),
+            selection: None,
+            payload_refs: Vec::new(),
+            repair_authorized: None,
         };
         tx.append_line(&JournalLine {
             line_type: "header".to_string(),
@@ -819,6 +852,37 @@ impl Transaction {
         })
     }
 
+    /// Authorize replacing existing files that this installation's manifest
+    /// recorded, even when their bytes changed since install. Repair uses
+    /// this: it targets recorded files only and the transaction still backs
+    /// the old bytes up, so rollback restores them.
+    pub fn authorize_repair(&mut self, paths: impl IntoIterator<Item = String>) {
+        self.repair_authorized = Some(
+            paths
+                .into_iter()
+                .map(|path| path.replace('\\', "/").to_lowercase())
+                .collect(),
+        );
+    }
+
+    /// Record the component selection this transaction installs. It is
+    /// written into the installed manifest so clean/verify/repair can scope
+    /// themselves to this selection instead of guessing from path prefixes.
+    pub fn set_selection(
+        &mut self,
+        component: &str,
+        version: &str,
+        host_arch: &str,
+        target_arch: &str,
+    ) {
+        self.selection = Some(ManifestSelection {
+            component: component.to_string(),
+            version: version.to_string(),
+            host_arch: host_arch.to_string(),
+            target_arch: target_arch.to_string(),
+        });
+    }
+
     /// Extract one package's payloads into its own staging directory.
     ///
     /// A valid v2 extraction marker skips the extraction entirely (the
@@ -846,9 +910,8 @@ impl Transaction {
                 .join(&dir_name),
         )?;
 
-        let marker_dir = self.root.join(".msvc-kit-extracted");
         let mut files = Vec::new();
-        let mut skipped_via_marker = false;
+        let skipped_via_marker = false;
         let mut extracted_any = false;
 
         for payload in payload_files {
@@ -878,10 +941,24 @@ impl Transaction {
                     )));
                 }
             }
-            if super::probe_extraction_marker(&marker_dir, payload).await? {
-                skipped_via_marker = true;
-                continue;
-            }
+            // Record the source payload for repair before extraction. A
+            // transaction always re-extracts from the payload so the staged
+            // file list (and therefore the installed manifest) is the full
+            // selection, never a marker-derived subset.
+            let payload_sha256 = match expected_sha256.clone() {
+                Some(digest) => digest,
+                None => compute_file_hash(payload).await?,
+            };
+            let payload_size = tokio::fs::metadata(payload).await?.len();
+            self.payload_refs.push(ManifestPayload {
+                file_name: payload
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                sha256: payload_sha256,
+                size: payload_size,
+            });
             super::extract_package_with_progress(
                 &payload.clone(),
                 &package_dir,
@@ -1105,7 +1182,13 @@ impl Transaction {
                     let owned = ownership_lookup
                         .get(&key)
                         .map(|entry| entry.sha256.as_deref() == Some(hash.to_lowercase().as_str()))
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        // A repair may replace a file this install's manifest
+                        // recorded; the old bytes are still backed up.
+                        || self
+                            .repair_authorized
+                            .as_ref()
+                            .is_some_and(|paths| paths.contains(&key));
                     if owned {
                         let backup_name = backup_file_name(&key);
                         let backup_path = self.backup_dir.join(&backup_name);
@@ -1361,14 +1444,15 @@ impl Transaction {
 
         // ---- Installed manifest (atomic). ----
         self.faults.hit(FaultPoint::BeforeInstalledManifestWrite)?;
+        // Full selection inventory: every file this transaction verified
+        // (created, replaced or already identical) is recorded, so the
+        // manifest is the MSI File-table equivalent for scoped verify,
+        // uninstall and repair.
         let manifest = InstalledManifest {
             schema: INSTALLED_MANIFEST_SCHEMA.to_string(),
             install_id: self.tx_id.clone(),
             files: plan
                 .iter()
-                .filter(|(_, planned)| {
-                    matches!(planned, Planned::Create | Planned::ReplaceOwned { .. })
-                })
                 .map(|(file, _)| InstalledFileEntry {
                     path: file.relative.to_string_lossy().replace('\\', "/"),
                     size: file.size,
@@ -1377,6 +1461,8 @@ impl Transaction {
                     kind: "file".to_string(),
                 })
                 .collect(),
+            selection: self.selection.clone(),
+            payloads: self.payload_refs.clone(),
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
         ensure_safe_directory(
@@ -1964,6 +2050,9 @@ pub async fn recover_pending(root: &Path) -> Result<RecoveryReport> {
             ownership_added: HashMap::new(),
             // recover_pending already holds the root lock for this root.
             _root_lock: None,
+            selection: None,
+            payload_refs: Vec::new(),
+            repair_authorized: None,
         };
         match tx.rollback_inner().await {
             Ok(()) => {
