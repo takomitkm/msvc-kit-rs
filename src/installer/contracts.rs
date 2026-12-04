@@ -1,7 +1,6 @@
 //! Minimal internal data contracts for the install pipeline (spec 03 §3).
 //!
-//! The install plan document lives in [`super::plan`] and is public (the CLI
-//! plans and applies it). These documents are internal for now
+//! The install plan document is public (the CLI plans and applies it). These documents are internal for now
 //! (`pub(crate)`): they give P03+ a stable serialization target without yet
 //! committing the public library API to evolving shapes. They land ahead of
 //! their consumers (transaction and ownership code lands in P03), so the
@@ -30,9 +29,34 @@ pub struct InstalledFileEntry {
     pub kind: String,
 }
 
+/// Component selection a manifest covers (for scoped clean/verify/repair).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestSelection {
+    /// `msvc` or `sdk`.
+    pub component: String,
+    /// Full installed version (e.g. `14.44.34823` / `10.0.28000.0`).
+    pub version: String,
+    pub host_arch: String,
+    pub target_arch: String,
+}
+
+/// One source payload that produced the installed tree. Repair reads the same
+/// file name from the local download cache and re-verifies its digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestPayload {
+    pub file_name: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
 /// The installed manifest document (`msvc-kit.installed-manifest.v1`): the
 /// authoritative per-file digest record of what the last install left on
 /// disk, used for ownership decisions and later integrity verification.
+///
+/// New fields are optional so manifests written before they existed still
+/// load; consumers treat a missing selection/payload list as "unknown".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstalledManifest {
@@ -40,6 +64,12 @@ pub struct InstalledManifest {
     /// Install (transaction) identifier that produced this manifest.
     pub install_id: String,
     pub files: Vec<InstalledFileEntry>,
+    /// Component selection this manifest covers.
+    #[serde(default)]
+    pub selection: Option<ManifestSelection>,
+    /// Source payloads for repair (file name + digest in the download cache).
+    #[serde(default)]
+    pub payloads: Vec<ManifestPayload>,
 }
 
 /// Per-file ownership record (spec 03 §3.6). Several owners may reference the

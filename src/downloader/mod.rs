@@ -590,6 +590,30 @@ pub async fn download_sdk(options: &DownloadOptions) -> Result<InstallInfo> {
     downloader.download().await
 }
 
+/// Internal: download MSVC and return verified payload digests keyed by path.
+#[doc(hidden)]
+pub async fn download_msvc_with_digests(
+    options: &DownloadOptions,
+) -> Result<(
+    InstallInfo,
+    std::collections::HashMap<std::path::PathBuf, String>,
+)> {
+    let downloader = MsvcDownloader::new(options.with_configured_manifest_cache_dir());
+    downloader.download_with_digests().await
+}
+
+/// Internal: download Windows SDK and return verified payload digests.
+#[doc(hidden)]
+pub async fn download_sdk_with_digests(
+    options: &DownloadOptions,
+) -> Result<(
+    InstallInfo,
+    std::collections::HashMap<std::path::PathBuf, String>,
+)> {
+    let downloader = SdkDownloader::new(options.with_configured_manifest_cache_dir());
+    downloader.download_with_digests().await
+}
+
 /// Download both MSVC and Windows SDK
 ///
 /// Convenience function to download both components in one call.

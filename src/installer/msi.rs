@@ -96,6 +96,7 @@ pub trait MsiProcessRunner: Send + Sync {
 }
 
 /// Synchronous SHA256 file hash (called from the blocking msiexec path).
+#[allow(dead_code)]
 pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut file = std::fs::File::open(path)?;
@@ -118,6 +119,7 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
 /// — e.g. `Error 1304 ... Error writing to file: <path>` when the target
 /// path exceeds MAX_PATH 260. Return the first such line (trimmed) so the
 /// caller can surface it verbatim.
+#[allow(dead_code)]
 fn first_installer_failure_line(log_path: &Path) -> Option<String> {
     let bytes = std::fs::read(log_path).ok()?;
     let text = if bytes.starts_with(&[0xFF, 0xFE]) {
@@ -301,9 +303,12 @@ impl<'a> MsiexecBackend<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use std::path::PathBuf;
+    #[cfg(windows)]
     use std::sync::Mutex;
 
+    #[cfg(windows)]
     #[derive(Default)]
     struct FakeRunner {
         script: Mutex<Vec<Option<i32>>>,
@@ -311,6 +316,7 @@ mod tests {
         sleeps: Mutex<Vec<u64>>,
     }
 
+    #[cfg(windows)]
     impl FakeRunner {
         fn with_codes(codes: &[Option<i32>]) -> Self {
             Self {
@@ -324,6 +330,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     impl MsiProcessRunner for FakeRunner {
         fn run(&self, program: &str, args: &[String]) -> std::io::Result<RunOutcome> {
             self.runs.lock().unwrap().push(RunRecord {
@@ -348,6 +355,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     fn msi_fixture(dir: &Path) -> PathBuf {
         let path = dir.join("fixture.msi");
         std::fs::write(&path, b"not a real msi - the fake runner never reads it").unwrap();

@@ -40,7 +40,7 @@
 //! path. Do not describe the repeated checks as "closing" TOCTOU: they
 //! narrow the window, they do not eliminate it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -49,14 +49,24 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::contracts::{
-    InstalledFileEntry, InstalledManifest, JournalEvent, JournalEventKind, OwnershipEntry,
-    OwnershipIndexDocument, TransactionState, INSTALLED_MANIFEST_SCHEMA, OWNERSHIP_INDEX_SCHEMA,
-    TRANSACTION_JOURNAL_SCHEMA,
+    InstalledFileEntry, InstalledManifest, JournalEvent, JournalEventKind, ManifestPayload,
+    ManifestSelection, OwnershipEntry, OwnershipIndexDocument, TransactionState,
+    INSTALLED_MANIFEST_SCHEMA, OWNERSHIP_INDEX_SCHEMA, TRANSACTION_JOURNAL_SCHEMA,
 };
 use crate::downloader::hash::compute_file_hash;
 use crate::error::{MsvcKitError, Result};
 use crate::installer::path_safety::{ensure_safe_directory, real_dir_or_file};
 use crate::storage::atomic_write;
+/// Process-wide set of roots with a live `Transaction`. A second transaction
+/// for the same root in the same process is refused as busy instead of
+/// interleaving with (or recovering) the first. Cross-process exclusion is
+/// covered separately by the installation file lock.
+static ACTIVE_TX_ROOTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+fn active_tx_roots() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    ACTIVE_TX_ROOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
 
 pub(crate) const TRANSACTIONS_DIR: &str = "transactions";
 pub(crate) const INSTALLED_MANIFESTS_DIR: &str = "installed-manifests";
@@ -358,6 +368,27 @@ fn official_digest_for(payload: &Path, digests: &HashMap<PathBuf, String>) -> Op
         .map(|(_, digest)| digest.clone())
 }
 
+/// Drop one install's ownership claims after a manifest-driven uninstall.
+///
+/// Paths whose owner list becomes empty are removed from the index, so the
+/// registry never keeps claiming files that were deleted. Files shared with
+/// other selections keep their remaining owners. Errors are propagated: an
+/// uninstall that cannot update the registry must not report success.
+pub(crate) fn drop_owner_entries(root: &Path, install_id: &str) -> Result<()> {
+    let path = ownership_path(root);
+    super::path_safety::check_no_reparse_within(root, &path)?;
+    let Some(_meta) = real_dir_or_file(&path)? else {
+        return Ok(());
+    };
+    let mut document = load_ownership(root)?;
+    for entry in &mut document.entries {
+        entry.owners.retain(|owner| owner != install_id);
+    }
+    document.entries.retain(|entry| !entry.owners.is_empty());
+    let bytes = serde_json::to_vec_pretty(&document)?;
+    atomic_write(&path, &bytes)
+}
+
 /// Load the ownership index, or an empty one when the root predates it.
 fn load_ownership(root: &Path) -> Result<OwnershipIndexDocument> {
     let path = ownership_path(root);
@@ -435,7 +466,7 @@ fn valid_legacy_receipt(path: &Path) -> Result<bool> {
 
 /// Validate a v2 extraction marker: name shape plus schema and source digest
 /// inside the file. v1 markers ("&lt;name&gt;-&lt;16hex&gt;.done") never validate, exactly
-/// as in `probe_extraction_marker`.
+/// using the same source fingerprint that legacy v2 markers used.
 fn valid_legacy_marker(path: &Path) -> Result<bool> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -463,7 +494,7 @@ fn valid_legacy_marker(path: &Path) -> Result<bool> {
     let Ok(marker) = serde_json::from_slice::<LegacyMarker>(&bytes) else {
         return Ok(false);
     };
-    Ok(marker.schema == super::EXTRACTION_MARKER_SCHEMA && marker.source_sha256.len() == 64)
+    Ok(marker.schema == "msvc-kit.extraction-marker.v2" && marker.source_sha256.len() == 64)
 }
 
 /// Detect legacy msvc-kit management without following links or swallowing
@@ -536,19 +567,49 @@ pub struct Transaction {
     /// Ownership entries added by this transaction (path -> entry), for
     /// rollback bookkeeping.
     ownership_added: HashMap<String, OwnershipEntry>,
+    /// Held for the transaction lifetime so concurrent installers, bundle,
+    /// clean and recovery on the same root serialize.
+    _root_lock: Option<crate::toolchain_lock::RootLock>,
+    /// Component selection this transaction installs, recorded in the
+    /// installed manifest for scoped clean/verify/repair.
+    selection: Option<ManifestSelection>,
+    /// Source payloads staged by this transaction (manifest repair refs).
+    payload_refs: Vec<ManifestPayload>,
+    /// Files explicitly authorized for replacement by an installed manifest
+    /// (a repair run). Without this, only a matching ownership entry allows
+    /// replacing an existing file (see the unowned-conflict rule above).
+    repair_authorized: Option<HashSet<String>>,
+}
+
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        let canonical = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        if let Ok(mut active) = active_tx_roots().lock() {
+            active.remove(&canonical);
+        }
+    }
 }
 
 impl Transaction {
     /// Begin a new transaction after verifying no unresolved state blocks it.
     ///
-    /// Callers must hold the install root lock; `recover_pending` must have
+    /// This acquires the install root lock itself; `recover_pending` must have
     /// been run (this constructor re-checks for `needs_recovery` markers).
     pub fn begin(root: &Path, plan_id: &str, faults: FaultHook) -> Result<Self> {
         // P1: establish a verified directory chain before *any* read or
         // write. A junction/symlink at `.msvc-kit` or `transactions` would
-        // otherwise redirect journal creation outside the install root.
+        // otherwise redirect journal creation outside the install root. This
+        // must run before the lock file (under `.msvc-kit`) is created.
         let ms_kit = ensure_safe_directory(root, Path::new(".msvc-kit"))?;
         let tx_root = ensure_safe_directory(&ms_kit, Path::new(TRANSACTIONS_DIR))?;
+        // Unified lock protocol: hold the per-root installation lock for the
+        // whole transaction so concurrent installers, bundle, clean and
+        // recovery cannot interleave. The control directory is already proven
+        // to be a real directory, so the lock file cannot escape the root.
+        let root_lock = crate::toolchain_lock::lock_installation(root)?;
         // Refuse to start when any transaction is in needs-recovery. Entries
         // are checked with symlink_metadata and never followed; an entry that
         // is not a real directory is an unsafe workspace and refused.
@@ -579,18 +640,23 @@ impl Transaction {
                 )));
             }
         }
-        // A secure random nonce makes collisions impossible even when the
-        // same process starts twice within one second with the same plan.
-        // `create_dir` (not `create_dir_all`) is the exclusive claim: an
-        // existing directory is never reused or overwritten.
-        use rand::RngCore as _;
-        let mut nonce = [0u8; 12];
-        rand::rng().fill_bytes(&mut nonce);
+        // A per-process monotonic nonce plus nanosecond clock makes
+        // collisions effectively impossible even when the same process starts
+        // twice within one second with the same plan. `create_dir` (not
+        // `create_dir_all`) is the exclusive claim: an existing directory is
+        // never reused or overwritten.
+        static TX_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TX_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let nonce = format!("{:016x}{:08x}", nanos as u64, seq as u32);
         let tx_id = format!(
             "{}-{}-{}",
             chrono::Utc::now().format("%Y%m%dT%H%M%S"),
             &sha256_hex(format!("{plan_id}|{}", std::process::id()).as_bytes())[..12],
-            hex::encode(nonce)
+            nonce
         );
         let tx_relative = Path::new(TRANSACTIONS_DIR).join(&tx_id);
         let tx_dir = tx_root.join(&tx_id);
@@ -603,6 +669,22 @@ impl Transaction {
         let journal_path = tx_dir.join(JOURNAL_FILE);
         faults.hit(FaultPoint::AfterWorkspaceCreated)?;
 
+        // Same-process same-plan serialization: refuse a second live
+        // transaction for the same root and plan instead of interleaving with
+        // (or recovering) the first. A different plan for the same root may
+        // run sequentially; cross-process exclusion is the file lock.
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        {
+            let mut active = active_tx_roots()
+                .lock()
+                .map_err(|_| MsvcKitError::Other("transaction registry poisoned".to_string()))?;
+            if !active.insert(canonical) {
+                return Err(MsvcKitError::Other(format!(
+                    "another transaction is already active for {}; wait for it to finish before starting a new install",
+                    root.display()
+                )));
+            }
+        }
         let mut tx = Self {
             root: root.to_path_buf(),
             tx_id: tx_id.clone(),
@@ -614,6 +696,10 @@ impl Transaction {
             state: TransactionState::Created,
             faults,
             ownership_added: HashMap::new(),
+            _root_lock: Some(root_lock),
+            selection: None,
+            payload_refs: Vec::new(),
+            repair_authorized: None,
         };
         tx.append_line(&JournalLine {
             line_type: "header".to_string(),
@@ -638,6 +724,11 @@ impl Transaction {
 
     pub fn journal_path(&self) -> &Path {
         &self.journal_path
+    }
+
+    /// The transaction workspace directory (journal, packages, backup).
+    pub fn tx_dir(&self) -> &Path {
+        &self.tx_dir
     }
 
     /// Re-check the full boundary immediately before a write and create any
@@ -761,6 +852,37 @@ impl Transaction {
         })
     }
 
+    /// Authorize replacing existing files that this installation's manifest
+    /// recorded, even when their bytes changed since install. Repair uses
+    /// this: it targets recorded files only and the transaction still backs
+    /// the old bytes up, so rollback restores them.
+    pub fn authorize_repair(&mut self, paths: impl IntoIterator<Item = String>) {
+        self.repair_authorized = Some(
+            paths
+                .into_iter()
+                .map(|path| path.replace('\\', "/").to_lowercase())
+                .collect(),
+        );
+    }
+
+    /// Record the component selection this transaction installs. It is
+    /// written into the installed manifest so clean/verify/repair can scope
+    /// themselves to this selection instead of guessing from path prefixes.
+    pub fn set_selection(
+        &mut self,
+        component: &str,
+        version: &str,
+        host_arch: &str,
+        target_arch: &str,
+    ) {
+        self.selection = Some(ManifestSelection {
+            component: component.to_string(),
+            version: version.to_string(),
+            host_arch: host_arch.to_string(),
+            target_arch: target_arch.to_string(),
+        });
+    }
+
     /// Extract one package's payloads into its own staging directory.
     ///
     /// A valid v2 extraction marker skips the extraction entirely (the
@@ -788,9 +910,8 @@ impl Transaction {
                 .join(&dir_name),
         )?;
 
-        let marker_dir = self.root.join(".msvc-kit-extracted");
         let mut files = Vec::new();
-        let mut skipped_via_marker = false;
+        let skipped_via_marker = false;
         let mut extracted_any = false;
 
         for payload in payload_files {
@@ -807,16 +928,41 @@ impl Transaction {
                     payload.display()
                 )));
             }
-            let probe = super::probe_extraction_marker(&marker_dir, payload).await?;
-            if probe.valid {
-                skipped_via_marker = true;
-                continue;
+            // Verify the official digest before the installer sees the file.
+            // Download-time verification and the extraction moment are
+            // separate; a payload replaced in between must not reach the
+            // installer.
+            if let Some(expected) = expected_sha256.as_deref() {
+                let actual = compute_file_hash(payload).await?;
+                if !actual.eq_ignore_ascii_case(expected) {
+                    return Err(MsvcKitError::Other(format!(
+                        "Refusing to install {}: SHA256 hash mismatch (expected {expected}, got {actual})",
+                        payload.display()
+                    )));
+                }
             }
+            // Record the source payload for repair before extraction. A
+            // transaction always re-extracts from the payload so the staged
+            // file list (and therefore the installed manifest) is the full
+            // selection, never a marker-derived subset.
+            let payload_sha256 = match expected_sha256.clone() {
+                Some(digest) => digest,
+                None => compute_file_hash(payload).await?,
+            };
+            let payload_size = tokio::fs::metadata(payload).await?.len();
+            self.payload_refs.push(ManifestPayload {
+                file_name: payload
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("unknown")
+                    .to_string(),
+                sha256: payload_sha256,
+                size: payload_size,
+            });
             super::extract_package_with_progress(
                 &payload.clone(),
                 &package_dir,
                 super::inner_progress_enabled(),
-                expected_sha256.as_deref(),
             )
             .await?;
             extracted_any = true;
@@ -1036,8 +1182,14 @@ impl Transaction {
                     let owned = ownership_lookup
                         .get(&key)
                         .map(|entry| entry.sha256.as_deref() == Some(hash.to_lowercase().as_str()))
-                        .unwrap_or(false);
-                    if owned || legacy_managed {
+                        .unwrap_or(false)
+                        // A repair may replace a file this install's manifest
+                        // recorded; the old bytes are still backed up.
+                        || self
+                            .repair_authorized
+                            .as_ref()
+                            .is_some_and(|paths| paths.contains(&key));
+                    if owned {
                         let backup_name = backup_file_name(&key);
                         let backup_path = self.backup_dir.join(&backup_name);
                         replaced += 1;
@@ -1047,9 +1199,17 @@ impl Transaction {
                             old_hash: hash.clone(),
                         }
                     } else {
+                        // A legacy receipt/marker only proves that *some*
+                        // msvc-kit install existed; it is not per-file
+                        // ownership. Different bytes without a matching
+                        // ownership entry must be refused, not replaced.
+                        let hint = if legacy_managed {
+                            " (a legacy receipt/marker does not authorize replacing this file)"
+                        } else {
+                            ""
+                        };
                         conflicts.push(format!(
-                            "{key}: existing file is not owned by msvc-kit and its bytes \
-                             ({hash}) differ from the planned content ({})",
+                            "{key}: existing file is not owned by msvc-kit and its bytes                              ({hash}) differ from the planned content ({}){hint}",
                             file.sha256
                         ));
                         continue;
@@ -1284,14 +1444,15 @@ impl Transaction {
 
         // ---- Installed manifest (atomic). ----
         self.faults.hit(FaultPoint::BeforeInstalledManifestWrite)?;
+        // Full selection inventory: every file this transaction verified
+        // (created, replaced or already identical) is recorded, so the
+        // manifest is the MSI File-table equivalent for scoped verify,
+        // uninstall and repair.
         let manifest = InstalledManifest {
             schema: INSTALLED_MANIFEST_SCHEMA.to_string(),
             install_id: self.tx_id.clone(),
             files: plan
                 .iter()
-                .filter(|(_, planned)| {
-                    matches!(planned, Planned::Create | Planned::ReplaceOwned { .. })
-                })
                 .map(|(file, _)| InstalledFileEntry {
                     path: file.relative.to_string_lossy().replace('\\', "/"),
                     size: file.size,
@@ -1300,6 +1461,8 @@ impl Transaction {
                     kind: "file".to_string(),
                 })
                 .collect(),
+            selection: self.selection.clone(),
+            payloads: self.payload_refs.clone(),
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
         ensure_safe_directory(
@@ -1316,10 +1479,16 @@ impl Transaction {
         self.append_event(JournalEventKind::Committed, "", None)?;
         self.faults.hit(FaultPoint::AfterCommittedMarker)?;
 
-        // ---- Cleanup: backups are no longer needed after a clean commit. ----
+        // ---- Cleanup: backups and staged packages are no longer needed
+        // after a clean commit. Leaving the staging tree behind would grow
+        // the root on every update and could leak into a published bundle.
         self.faults.hit(FaultPoint::BeforeCleanup)?;
         let _ = std::fs::remove_dir_all(&self.backup_dir);
+        let _ = std::fs::remove_dir_all(&self.packages_dir);
 
+        // The commit is durable; this transaction will not touch the root
+        // again, so release the same-process writer slot now.
+        self.release_active_slot();
         Ok(CommittedInstall {
             transaction_id: self.tx_id.clone(),
             created,
@@ -1327,6 +1496,17 @@ impl Transaction {
             skipped,
             written,
         })
+    }
+
+    /// Remove this transaction from the same-process active-root registry.
+    fn release_active_slot(&self) {
+        let canonical = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        if let Ok(mut active) = active_tx_roots().lock() {
+            active.remove(&canonical);
+        }
     }
 
     /// Roll back using the journal (best effort, spec 05 §8.2). Consumes the
@@ -1342,6 +1522,7 @@ impl Transaction {
                     let _ = self.mark_needs_recovery(&error.to_string());
                     return Err(error);
                 }
+                self.release_active_slot();
                 Ok(())
             }
             Err(error) => {
@@ -1524,6 +1705,15 @@ impl Transaction {
                         std::fs::rename(&backup, &target)?;
                     } else {
                         let actual = compute_file_hash(&target).await?;
+                        if actual.eq_ignore_ascii_case(plan.old_hash.as_deref().unwrap_or_default())
+                        {
+                            // Already restored by a previous replay: this is
+                            // the desired end state. Drop any leftover backup
+                            // so repeated recovery converges instead of
+                            // demanding the new hash again.
+                            let _ = std::fs::remove_file(&backup);
+                            continue;
+                        }
                         if !actual.eq_ignore_ascii_case(new_hash) {
                             return Err(rollback_conflict(
                                 &path,
@@ -1754,6 +1944,10 @@ fn compute_file_hash_sync(path: &Path) -> Result<String> {
 /// - Needs-recovery transactions: reported, never touched (until their
 ///   marker is removed by an explicit user decision).
 pub async fn recover_pending(root: &Path) -> Result<RecoveryReport> {
+    // Serialize recovery with installers on the same root. This is a
+    // separate short-lived acquisition; callers must not hold a Transaction
+    // for the same root while calling this.
+    let _root_lock = crate::toolchain_lock::lock_installation(root)?;
     let mut report = RecoveryReport::default();
     let tx_root = transactions_dir(root);
     let Some(tx_root_meta) = real_dir_or_file(&tx_root)? else {
@@ -1854,6 +2048,11 @@ pub async fn recover_pending(root: &Path) -> Result<RecoveryReport> {
             state: TransactionState::Committing,
             faults: FaultHook::none(),
             ownership_added: HashMap::new(),
+            // recover_pending already holds the root lock for this root.
+            _root_lock: None,
+            selection: None,
+            payload_refs: Vec::new(),
+            repair_authorized: None,
         };
         match tx.rollback_inner().await {
             Ok(()) => {

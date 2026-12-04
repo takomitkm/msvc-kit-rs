@@ -466,95 +466,136 @@ fn cab_benign_extraction_still_works() {
     );
 }
 
-// ---------- extraction markers carry content identity (v2) -----------------
+// ---------- pre-existing staging boundary links (must not be followed) ----
 
-#[tokio::test]
-async fn extraction_markers_record_source_sha256() {
-    let fx = Fixture::new("payload.vsix");
-    make_zip(&fx.archive, &[file_entry("a.txt", b"one")]);
+#[cfg(windows)]
+#[test]
+fn zip_refuses_preexisting_junction_in_target_tree() {
+    let fx = Fixture::new("junction.vsix");
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let junction = fx.target.join("linked");
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&outside)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !status.is_ok_and(|s| s.success()) {
+        eprintln!("junction integration test skipped: mklink /J unavailable");
+        return;
+    }
+    make_zip(&fx.archive, &[file_entry("linked/safe.txt", b"payload")]);
+    let before = tree(&fx.target);
+    let sentinel = outside.join("sentinel.txt");
+    fs::write(&sentinel, b"do not touch").unwrap();
 
-    msvc_kit::installer::extract_packages_with_progress(
-        std::slice::from_ref(&fx.archive),
-        &fx.target,
-        "test",
-    )
-    .await
-    .unwrap();
-
-    let marker_dir = fx.target.join(".msvc-kit-extracted");
-    let markers: Vec<_> = fs::read_dir(&marker_dir)
+    let result = tokio::runtime::Runtime::new()
         .unwrap()
-        .filter_map(|e| e.ok())
-        .collect();
-    assert_eq!(markers.len(), 1, "exactly one v2 marker expected");
-    let bytes = fs::read(markers[0].path()).unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        value.get("schema").and_then(|v| v.as_str()),
-        Some("msvc-kit.extraction-marker.v2"),
-        "marker must identify its schema"
-    );
+        .block_on(msvc_kit::installer::extract_vsix(&fx.archive, &fx.target));
+    let error = result.expect_err("extraction through a junction must be refused");
     assert!(
-        value
-            .get("source_sha256")
-            .and_then(|v| v.as_str())
-            .is_some_and(|sha| sha.len() == 64),
-        "marker must carry the source archive SHA256"
+        error.to_string().to_lowercase().contains("reparse point"),
+        "expected a reparse-point refusal, got: {error}"
     );
+    assert_eq!(before, tree(&fx.target), "target tree changed on refusal");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
 }
 
-#[tokio::test]
-async fn legacy_ok_markers_are_ignored_and_upgraded() {
-    let fx = Fixture::new("legacy.vsix");
-    make_zip(&fx.archive, &[file_entry("legacy.txt", b"x")]);
+#[cfg(windows)]
+#[test]
+fn cab_refuses_preexisting_file_symlink_at_target_path() {
+    let fx = Fixture::new("cab-link.cab");
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let sentinel = outside.join("sentinel.txt");
+    fs::write(&sentinel, b"do not touch").unwrap();
+    fs::create_dir_all(&fx.target).unwrap();
+    let target_file = fx.target.join("linked.txt");
+    if std::os::windows::fs::symlink_file(&sentinel, &target_file).is_err() {
+        eprintln!("file symlink test skipped: symlink creation unavailable");
+        return;
+    }
+    make_cab(&fx.archive, &[("linked.txt", b"payload")]);
+    let before_tree = tree(&fx.target);
+    let before_bytes = fs::read(&target_file).unwrap();
 
-    // Forge a legacy v1 marker exactly like the pre-v2 extractor wrote it.
-    let marker_dir = fx.target.join(".msvc-kit-extracted");
-    fs::create_dir_all(&marker_dir).unwrap();
-    let metadata = fs::metadata(&fx.archive).unwrap();
-    let modified = metadata
-        .modified()
+    let result = tokio::runtime::Runtime::new()
         .unwrap()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let mut hasher = sha2::Sha256::new();
-    use sha2::Digest as _;
-    hasher.update(fx.archive.to_string_lossy().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(metadata.len().to_le_bytes());
-    hasher.update(b"\0");
-    hasher.update(modified.to_le_bytes());
-    let fingerprint = hex::encode(hasher.finalize());
-    let legacy = marker_dir.join(format!("legacy.vsix-{}.done", &fingerprint[..16]));
-    fs::write(&legacy, b"ok").unwrap();
-
-    msvc_kit::installer::extract_packages_with_progress(
-        std::slice::from_ref(&fx.archive),
-        &fx.target,
-        "test",
-    )
-    .await
-    .unwrap();
-
+        .block_on(msvc_kit::installer::extract_cab(&fx.archive, &fx.target));
+    let error = result.expect_err("CAB extraction through a symlink must be refused");
     assert!(
-        fx.target.join("legacy.txt").is_file(),
-        "legacy marker must not skip extraction"
+        error.to_string().to_lowercase().contains("reparse point"),
+        "expected a reparse-point refusal, got: {error}"
     );
-    assert!(
-        legacy.is_file(),
-        "legacy marker itself must remain untouched"
-    );
-    let v2_count = fs::read_dir(&marker_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            name.starts_with("legacy.vsix-") && name.contains("-v2-")
-        })
-        .count();
     assert_eq!(
-        v2_count, 1,
-        "a v2 marker must be written after re-extraction"
+        before_tree,
+        tree(&fx.target),
+        "target tree changed on refusal"
     );
+    assert_eq!(fs::read(&target_file).unwrap(), before_bytes);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn zip_refuses_preexisting_symlink_in_target_tree() {
+    use std::os::unix::fs::symlink;
+
+    let fx = Fixture::new("symlink.vsix");
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&fx.target).unwrap();
+    let link = fx.target.join("linked");
+    symlink(&outside, &link).unwrap();
+    let sentinel = outside.join("sentinel.txt");
+    fs::write(&sentinel, b"do not touch").unwrap();
+    make_zip(&fx.archive, &[file_entry("linked/safe.txt", b"payload")]);
+    let before = tree(&fx.target);
+
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(msvc_kit::installer::extract_vsix(&fx.archive, &fx.target));
+    let error = result.expect_err("extraction through a symlink must be refused");
+    assert!(
+        error.to_string().to_lowercase().contains("reparse point"),
+        "expected a reparse-point refusal, got: {error}"
+    );
+    assert_eq!(before, tree(&fx.target), "target tree changed on refusal");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn cab_refuses_preexisting_file_symlink_at_target_path() {
+    use std::os::unix::fs::symlink;
+
+    let fx = Fixture::new("cab-link.cab");
+    let outside = fx.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let sentinel = outside.join("sentinel.txt");
+    fs::write(&sentinel, b"do not touch").unwrap();
+    fs::create_dir_all(&fx.target).unwrap();
+    let target_file = fx.target.join("linked.txt");
+    symlink(&sentinel, &target_file).unwrap();
+    make_cab(&fx.archive, &[("linked.txt", b"payload")]);
+    let before_tree = tree(&fx.target);
+    let before_bytes = fs::read(&target_file).unwrap();
+
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(msvc_kit::installer::extract_cab(&fx.archive, &fx.target));
+    let error = result.expect_err("CAB extraction through a symlink must be refused");
+    assert!(
+        error.to_string().to_lowercase().contains("reparse point"),
+        "expected a reparse-point refusal, got: {error}"
+    );
+    assert_eq!(
+        before_tree,
+        tree(&fx.target),
+        "target tree changed on refusal"
+    );
+    assert_eq!(fs::read(&target_file).unwrap(), before_bytes);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"do not touch");
 }
