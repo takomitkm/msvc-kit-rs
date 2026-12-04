@@ -710,8 +710,23 @@ enum Commands {
     },
 }
 
+fn main() -> anyhow::Result<()> {
+    // The CLI's async state machine aggregates every subcommand branch, so
+    // adding a maintenance command can push it past Windows' 1 MiB default
+    // thread stack (every invocation, even `--help`, then dies with
+    // 0xC00000FD before clap runs). Run that state machine on an explicit
+    // larger stack; the tokio worker threads keep their normal stacks.
+    std::thread::Builder::new()
+        .name("msvc-kit-main".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run)
+        .expect("failed to spawn msvc-kit main thread")
+        .join()
+        .expect("msvc-kit main thread panicked")
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     // `--config` is global: it applies to every subcommand, including the ones
