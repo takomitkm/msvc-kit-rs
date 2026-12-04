@@ -684,3 +684,81 @@ async fn apply_aborts_when_served_bytes_do_not_match_plan_digest() {
     // The install root was never mutated.
     assert!(!target.join(PAYLOAD_ENTRY).exists());
 }
+
+#[tokio::test]
+async fn apply_no_cache_uses_temporary_payload_cache() {
+    let mut server = mockito::Server::new_async().await;
+    let payload = payload_bytes();
+    let payload_sha = compute_hash(&payload);
+    let vsman = msvc_manifest_body(
+        &format!("{}/payload", server.url()),
+        &payload_sha,
+        payload.len() as u64,
+    );
+    let vsman_sha = compute_hash(vsman.as_bytes());
+    let channel = channel_body(&format!("{}/manifest", server.url()), &vsman_sha);
+    let selector = serve_manifests(
+        &mut server,
+        &channel,
+        &vsman,
+        FetchCounts {
+            channel_full: 1,
+            vsman_full: 1,
+            vsman_304: 0,
+        },
+    )
+    .await;
+    let _payload = server
+        .mock("GET", "/payload")
+        .with_status(200)
+        .with_body(&payload)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let cache = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let plan = create_install_plan(&plan_options(&selector, cache.path(), &target))
+        .await
+        .unwrap();
+
+    let temp_cache = tempfile::tempdir().unwrap();
+    let report = msvc_kit::apply_install_plan_with_cache(&plan, None, Some(temp_cache.path()))
+        .await
+        .unwrap();
+    assert_eq!(report.installed, vec!["msvc".to_string()]);
+    // Payloads were downloaded into the temporary cache, not the target root.
+    let in_temp: Vec<_> = walkdir_files(temp_cache.path());
+    assert!(
+        in_temp.iter().any(|p| p.ends_with(PAYLOAD_NAME)),
+        "payload must land in the temporary cache: {in_temp:?}"
+    );
+    assert!(
+        !target
+            .join("downloads")
+            .join("msvc")
+            .join("14_44_x64_x64")
+            .join(PAYLOAD_NAME)
+            .exists(),
+        "no payload may land in the target's downloads dir"
+    );
+}
+
+fn walkdir_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    fn rec(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    rec(&p, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    rec(root, &mut out);
+    out
+}

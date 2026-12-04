@@ -11,10 +11,11 @@ pub mod resolver;
 pub mod transaction;
 
 pub use plan::{
-    apply_install_plan, create_install_plan, create_install_plan_with_profile,
-    load_and_verify_plan, revalidate_plan, verify_downloaded_against_plan, ApplyReport,
-    DiskUsageEstimate, InstallPlanDocument, PlanAction, PlanActionKind, PlanOptions, PlanPayload,
-    PlanRequest, PlanRevalidation, PrivilegeRequirement, ResolvedSummary,
+    apply_install_plan, apply_install_plan_with_cache, create_install_plan,
+    create_install_plan_with_profile, load_and_verify_plan, revalidate_plan,
+    verify_downloaded_against_plan, ApplyReport, DiskUsageEstimate, InstallPlanDocument,
+    PlanAction, PlanActionKind, PlanOptions, PlanPayload, PlanRequest, PlanRevalidation,
+    PrivilegeRequirement, ResolvedSummary,
 };
 
 use futures::{stream, StreamExt};

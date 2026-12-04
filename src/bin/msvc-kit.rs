@@ -543,6 +543,16 @@ enum Commands {
         /// Path to the plan JSON produced by `msvc-kit plan`
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
+
+        /// Validate the plan and report stale observations without writing
+        /// anything (no install root, no payload downloads)
+        #[arg(long)]
+        check_only: bool,
+
+        /// Download payloads into a temporary cache instead of the install
+        /// root's downloads directory
+        #[arg(long)]
+        no_cache: bool,
     },
 
     Doctor {
@@ -1803,8 +1813,33 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
-        Commands::Apply { plan } => {
+        Commands::Apply {
+            plan,
+            check_only,
+            no_cache,
+        } => {
             let document = msvc_kit::load_and_verify_plan(&plan)?;
+            let no_cache_temp: Option<tempfile::TempDir> = if no_cache {
+                Some(tempfile::tempdir()?)
+            } else {
+                None
+            };
+            let cache_dir = match &no_cache_temp {
+                Some(dir) => dir.path().to_path_buf(),
+                None => config.manifest_cache_dir(),
+            };
+            if check_only {
+                println!("Checking plan {} ...", document.plan_id);
+                let result = msvc_kit::revalidate_plan(&document, &cache_dir).await?;
+                for reason in &result.stale_reasons {
+                    eprintln!("stale: {reason}");
+                }
+                if !result.stale_reasons.is_empty() {
+                    anyhow::bail!("the plan is stale; rerun `msvc-kit plan`");
+                }
+                println!("plan {} is current", document.plan_id);
+                return Ok(());
+            }
             println!("Applying plan {} ...", document.plan_id);
             if !document.blocking_conflicts.is_empty() {
                 anyhow::bail!(
@@ -1812,7 +1847,9 @@ async fn main() -> anyhow::Result<()> {
                     document.blocking_conflicts.len()
                 );
             }
-            let report = msvc_kit::apply_install_plan(&document, None).await?;
+            let payload_cache = no_cache_temp.as_ref().map(|dir| dir.path());
+            let report =
+                msvc_kit::apply_install_plan_with_cache(&document, None, payload_cache).await?;
             for component in &report.installed {
                 println!("installed {component}");
             }

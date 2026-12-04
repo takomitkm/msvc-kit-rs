@@ -1131,6 +1131,17 @@ pub async fn apply_install_plan(
     plan: &InstallPlanDocument,
     http_client: Option<reqwest::Client>,
 ) -> Result<ApplyReport> {
+    apply_install_plan_with_cache(plan, http_client, None).await
+}
+
+/// Apply a plan, optionally using `cache_root` instead of the plan's target
+/// root for payload downloads (`--no-cache`). The install itself still lands
+/// in the plan's recorded target root.
+pub async fn apply_install_plan_with_cache(
+    plan: &InstallPlanDocument,
+    http_client: Option<reqwest::Client>,
+    cache_root: Option<&Path>,
+) -> Result<ApplyReport> {
     let target_root = PathBuf::from(&plan.observations.target_root);
     let host = plan.request.host_arch.clone();
     let target = plan
@@ -1171,7 +1182,13 @@ pub async fn apply_install_plan(
         if payloads.is_empty() {
             continue;
         }
-        let dir = planned_download_dir(&target_root, slug, &version, &host, &target);
+        let dir = match cache_root {
+            Some(root) => root
+                .join("downloads")
+                .join(slug)
+                .join(version.replace('.', "_")),
+            None => planned_download_dir(&target_root, slug, &version, &host, &target),
+        };
         tokio::fs::create_dir_all(&dir).await?;
         per_component.push((slug, dir, payloads));
     }

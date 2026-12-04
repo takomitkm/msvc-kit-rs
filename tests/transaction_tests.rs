@@ -90,6 +90,38 @@ impl Fixture {
     }
 }
 
+/// Create an msvc-kit-owned pre-existing file: write `contents` at `path`
+/// and record its digest in a real ownership index (not a legacy receipt).
+fn write_owned_file(root: &Path, path: &str, contents: &[u8]) {
+    let target = root.join(path);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&target, contents).unwrap();
+    let dir = root.join(".msvc-kit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let index = dir.join("ownership.json");
+    // Merge into any existing index instead of replacing earlier entries.
+    let mut entries: Vec<serde_json::Value> = std::fs::read(&index)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|doc| doc["entries"].as_array().cloned())
+        .unwrap_or_default();
+    let key = path.to_lowercase().replace('\\', "/");
+    entries.retain(|entry| entry["path"].as_str() != Some(key.as_str()));
+    entries.push(serde_json::json!({
+        "path": key,
+        "sha256": sha(contents),
+        "kind": "file",
+        "owners": ["owned-1"]
+    }));
+    let doc = serde_json::json!({
+        "schema": "msvc-kit.ownership.v1",
+        "entries": entries
+    });
+    std::fs::write(&index, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+}
+
 /// Run a commit that dies at the injected fault WITHOUT rolling back,
 /// simulating a process crash: recovery must resolve the journal afterwards.
 async fn run_commit(
@@ -257,7 +289,9 @@ async fn reinstall_identical_files_skips_writes_and_adds_owner() {
 #[tokio::test]
 async fn replace_owned_file_backs_up_then_installs() {
     let fx = Fixture::new(&[(REL_FILE, b"content-b")]);
-    fx.make_legacy_with_conflicting_file(REL_FILE, b"old-bytes");
+    // Real per-file ownership (not a legacy receipt, which only proves
+    // that some install existed and must not authorize a replacement).
+    write_owned_file(&fx.root, REL_FILE, b"old-bytes");
     let before = root_tree(&fx.root);
 
     let mut tx = transaction::Transaction::begin(&fx.root, "plan-1", FaultHook::none()).unwrap();
@@ -931,7 +965,7 @@ fn read_journal(root: &Path, tx_id: &str) -> String {
 #[tokio::test]
 async fn recovery_refuses_reparse_point_planted_after_crash() {
     let fx = Fixture::new(&[(REL_FILE, b"new-bytes")]);
-    fx.make_legacy_with_conflicting_file(REL_FILE, b"original-bytes");
+    write_owned_file(&fx.root, REL_FILE, b"original-bytes");
 
     // Crash-equivalent: commit stops before the ownership write, no rollback.
     let result = run_commit(
@@ -1294,11 +1328,17 @@ async fn invalid_receipt_does_not_authorize_overwrite() {
 #[tokio::test]
 async fn genuine_legacy_receipt_still_allows_managed_replace() {
     let fx = Fixture::new(&[(REL_FILE, b"new-bytes")]);
-    fx.make_legacy_with_conflicting_file(REL_FILE, b"old-bytes");
-    let other = fx.root.join("VC/user-owned.dll");
-    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
-    std::fs::write(&other, b"foreign").unwrap();
-
+    // A genuine legacy install is represented by real per-file ownership
+    // plus the legacy receipt; the ownership entry authorizes the replace.
+    write_owned_file(&fx.root, REL_FILE, b"old-bytes");
+    let legacy_receipt = fx.root.join(".msvc-kit").join("receipts");
+    std::fs::create_dir_all(&legacy_receipt).unwrap();
+    std::fs::write(
+        legacy_receipt.join("msvc-14.44.35207-x64-x64.json"),
+        legacy_receipt_json(),
+    )
+    .unwrap();
+    write_owned_file(&fx.root, "other-owned.dll", b"foreign-owned");
     let mut tx = transaction::Transaction::begin(&fx.root, "plan", FaultHook::none()).unwrap();
     let staged = tx
         .stage_package(
@@ -1314,7 +1354,10 @@ async fn genuine_legacy_receipt_still_allows_managed_replace() {
 
     assert_eq!(outcome.replaced, 1);
     assert_eq!(std::fs::read(fx.root.join(REL_FILE)).unwrap(), b"new-bytes");
-    assert_eq!(std::fs::read(&other).unwrap(), b"foreign");
+    assert_eq!(
+        std::fs::read(fx.root.join("other-owned.dll")).unwrap(),
+        b"foreign-owned"
+    );
 }
 
 /// P1-B Test 1: `transactions` itself is a junction; begin must refuse and
@@ -1408,10 +1451,18 @@ async fn transaction_begin_rejects_junction_entry_in_transactions() {
 async fn transactions_have_unique_ids_for_same_plan() {
     let fx = Fixture::new(&[]);
     let first = transaction::Transaction::begin(&fx.root, "same-plan", FaultHook::none()).unwrap();
+    let first_journal = first.journal_path().to_path_buf();
+    let first_id = first.transaction_id().to_string();
+    // Same-process serialization: a second live transaction for the same root
+    // is refused as busy rather than getting its own workspace.
+    let error = transaction::Transaction::begin(&fx.root, "same-plan", FaultHook::none())
+        .expect_err("a second live transaction must be refused");
+    assert!(error.to_string().contains("already active"), "{error}");
+    drop(first);
+    // Once the first is gone, a new transaction gets a fresh id and journal.
     let second = transaction::Transaction::begin(&fx.root, "same-plan", FaultHook::none()).unwrap();
-    assert_ne!(first.transaction_id(), second.transaction_id());
-    assert_ne!(first.journal_path(), second.journal_path());
-    assert!(first.journal_path().is_file());
+    assert_ne!(second.transaction_id(), first_id);
+    assert_ne!(second.journal_path(), first_journal);
     assert!(second.journal_path().is_file());
 }
 
@@ -1751,5 +1802,167 @@ async fn toctou_replace_final_window_is_documented_residual_risk() {
     assert_eq!(
         std::fs::read(outside.join("sentinel.txt")).unwrap(),
         b"keep"
+    );
+}
+
+// ============================================================================
+// §3-named contract tests
+// ============================================================================
+
+/// A valid legacy receipt is evidence that *some* msvc-kit install existed,
+/// but it is not per-file ownership: an unrelated file with different bytes
+/// must be refused with its original bytes unchanged.
+#[tokio::test]
+async fn legacy_receipt_does_not_authorize_unrelated_replacement() {
+    let fx = Fixture::new(&[(REL_FILE, b"planned-bytes")]);
+    // Genuine legacy receipt, but no ownership entry for the target file.
+    fx.make_legacy_with_conflicting_file(REL_FILE, b"user-bytes");
+    let original = std::fs::read(fx.root.join(REL_FILE)).unwrap();
+
+    let error = commit_one(&fx.root, &fx.payload).await;
+    assert!(
+        error.to_string().contains("unowned files"),
+        "a legacy receipt must not authorize replacing an unrelated file: {error}"
+    );
+    assert_eq!(
+        std::fs::read(fx.root.join(REL_FILE)).unwrap(),
+        original,
+        "the original bytes must be unchanged"
+    );
+}
+
+/// After a clean commit the staging tree (packages/) and backups must be
+/// released; only the journal/audit trail remains.
+#[tokio::test]
+async fn commit_cleanup_releases_staging() {
+    let fx = Fixture::new(&[(REL_FILE, b"payload")]);
+    let mut tx =
+        transaction::Transaction::begin(&fx.root, "plan-clean", FaultHook::none()).unwrap();
+    let tx_dir = tx.tx_dir().to_path_buf();
+    let staged = tx
+        .stage_package(
+            PKG,
+            std::slice::from_ref(&fx.payload),
+            &HashMap::new(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+    let merged = tx.merge(std::slice::from_ref(&staged)).unwrap();
+    tx.commit(&merged).await.unwrap();
+
+    assert!(
+        !tx_dir.join("packages").exists(),
+        "staged packages must be released after commit"
+    );
+    assert!(
+        !tx_dir.join("backup").exists(),
+        "backups must be released after commit"
+    );
+    assert!(
+        tx_dir.join("journal.jsonl").is_file(),
+        "the journal stays for audit"
+    );
+    // A reinstall must not accumulate a second staging tree.
+    let mut tx2 =
+        transaction::Transaction::begin(&fx.root, "plan-clean-2", FaultHook::none()).unwrap();
+    let tx2_dir = tx2.tx_dir().to_path_buf();
+    let staged2 = tx2
+        .stage_package(
+            PKG,
+            std::slice::from_ref(&fx.payload),
+            &HashMap::new(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+    let merged2 = tx2.merge(std::slice::from_ref(&staged2)).unwrap();
+    tx2.commit(&merged2).await.unwrap();
+    assert!(!tx2_dir.join("packages").exists());
+}
+
+/// A live transaction must not be recovered by a second writer: while the
+/// first transaction is alive, `recover_pending` and a second `begin` must
+/// refuse, and the first workspace/journal must stay intact.
+#[tokio::test]
+async fn live_bundle_transaction_is_not_recovered_by_second_writer() {
+    let fx = Fixture::new(&[(REL_FILE, b"payload")]);
+    let mut first =
+        transaction::Transaction::begin(&fx.root, "plan-live", FaultHook::none()).unwrap();
+    let first_journal = first.journal_path().to_path_buf();
+    let first_tx_dir = first.tx_dir().to_path_buf();
+    let _staged = first
+        .stage_package(
+            PKG,
+            std::slice::from_ref(&fx.payload),
+            &HashMap::new(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+
+    // Second writer: begin must fail busy.
+    let error = transaction::Transaction::begin(&fx.root, "plan-live", FaultHook::none())
+        .expect_err("second writer must be refused while the first is live");
+    assert!(error.to_string().contains("already active"), "{error}");
+
+    // The first workspace and journal are untouched by the refusal.
+    assert!(first_journal.is_file());
+    assert!(first_tx_dir.is_dir());
+
+    // A different plan for the same root is also refused while one is live
+    // (one root, one writer), which is what prevents cross-call recovery.
+    let error2 = transaction::Transaction::begin(&fx.root, "plan-other", FaultHook::none())
+        .expect_err("same root must have one live writer");
+    assert!(error2.to_string().contains("already active"), "{error2}");
+
+    drop(first);
+    // After release a new transaction starts cleanly.
+    let _second =
+        transaction::Transaction::begin(&fx.root, "plan-live", FaultHook::none()).unwrap();
+}
+
+/// Replaying recovery after some files were already restored must converge
+/// instead of demanding the installed digest/backup again.
+#[tokio::test]
+async fn rollback_can_resume_after_each_restored_file() {
+    let fx = Fixture::new(&[(REL_FILE, b"new-bytes")]);
+    write_owned_file(&fx.root, REL_FILE, b"original-bytes");
+    // Crash before the ownership write so a journal + backup remain.
+    let result = run_commit(
+        &fx.root,
+        &fx.payload,
+        FaultHook::with_points(&[FaultPoint::BeforeOwnershipWrite]),
+    )
+    .await;
+    assert!(result.is_err());
+    let tx_dir = single_transaction_dir(&fx.root);
+    let tx_id = tx_dir.file_name().unwrap().to_string_lossy().into_owned();
+    let journal = fx
+        .root
+        .join(".msvc-kit")
+        .join("transactions")
+        .join(&tx_id)
+        .join("journal.jsonl");
+    assert!(journal.is_file());
+
+    // First recovery restores the original bytes.
+    let report = transaction::recover_pending(&fx.root).await.unwrap();
+    assert!(
+        report.rolled_back.contains(&tx_id) || report.cleaned_staging.contains(&tx_id),
+        "{report:?}"
+    );
+    assert_eq!(
+        std::fs::read(fx.root.join(REL_FILE)).unwrap(),
+        b"original-bytes"
+    );
+
+    // Second replay: the file is already at the old digest; recovery must be a
+    // clean no-op rather than a conflict.
+    let report2 = transaction::recover_pending(&fx.root).await.unwrap();
+    assert!(report2.needs_recovery.is_empty(), "{report2:?}");
+    assert_eq!(
+        std::fs::read(fx.root.join(REL_FILE)).unwrap(),
+        b"original-bytes"
     );
 }

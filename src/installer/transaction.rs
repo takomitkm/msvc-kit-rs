@@ -57,6 +57,16 @@ use crate::downloader::hash::compute_file_hash;
 use crate::error::{MsvcKitError, Result};
 use crate::installer::path_safety::{ensure_safe_directory, real_dir_or_file};
 use crate::storage::atomic_write;
+/// Process-wide set of roots with a live `Transaction`. A second transaction
+/// for the same root in the same process is refused as busy instead of
+/// interleaving with (or recovering) the first. Cross-process exclusion is
+/// covered separately by the installation file lock.
+static ACTIVE_TX_ROOTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+fn active_tx_roots() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    ACTIVE_TX_ROOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
 
 pub(crate) const TRANSACTIONS_DIR: &str = "transactions";
 pub(crate) const INSTALLED_MANIFESTS_DIR: &str = "installed-manifests";
@@ -541,6 +551,18 @@ pub struct Transaction {
     _root_lock: Option<crate::toolchain_lock::RootLock>,
 }
 
+impl Drop for Transaction {
+    fn drop(&mut self) {
+        let canonical = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        if let Ok(mut active) = active_tx_roots().lock() {
+            active.remove(&canonical);
+        }
+    }
+}
+
 impl Transaction {
     /// Begin a new transaction after verifying no unresolved state blocks it.
     ///
@@ -617,6 +639,22 @@ impl Transaction {
         let journal_path = tx_dir.join(JOURNAL_FILE);
         faults.hit(FaultPoint::AfterWorkspaceCreated)?;
 
+        // Same-process same-plan serialization: refuse a second live
+        // transaction for the same root and plan instead of interleaving with
+        // (or recovering) the first. A different plan for the same root may
+        // run sequentially; cross-process exclusion is the file lock.
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        {
+            let mut active = active_tx_roots()
+                .lock()
+                .map_err(|_| MsvcKitError::Other("transaction registry poisoned".to_string()))?;
+            if !active.insert(canonical) {
+                return Err(MsvcKitError::Other(format!(
+                    "another transaction is already active for {}; wait for it to finish before starting a new install",
+                    root.display()
+                )));
+            }
+        }
         let mut tx = Self {
             root: root.to_path_buf(),
             tx_id: tx_id.clone(),
@@ -653,6 +691,11 @@ impl Transaction {
 
     pub fn journal_path(&self) -> &Path {
         &self.journal_path
+    }
+
+    /// The transaction workspace directory (journal, packages, backup).
+    pub fn tx_dir(&self) -> &Path {
+        &self.tx_dir
     }
 
     /// Re-check the full boundary immediately before a write and create any
@@ -1063,7 +1106,7 @@ impl Transaction {
                         .get(&key)
                         .map(|entry| entry.sha256.as_deref() == Some(hash.to_lowercase().as_str()))
                         .unwrap_or(false);
-                    if owned || legacy_managed {
+                    if owned {
                         let backup_name = backup_file_name(&key);
                         let backup_path = self.backup_dir.join(&backup_name);
                         replaced += 1;
@@ -1073,9 +1116,17 @@ impl Transaction {
                             old_hash: hash.clone(),
                         }
                     } else {
+                        // A legacy receipt/marker only proves that *some*
+                        // msvc-kit install existed; it is not per-file
+                        // ownership. Different bytes without a matching
+                        // ownership entry must be refused, not replaced.
+                        let hint = if legacy_managed {
+                            " (a legacy receipt/marker does not authorize replacing this file)"
+                        } else {
+                            ""
+                        };
                         conflicts.push(format!(
-                            "{key}: existing file is not owned by msvc-kit and its bytes \
-                             ({hash}) differ from the planned content ({})",
+                            "{key}: existing file is not owned by msvc-kit and its bytes                              ({hash}) differ from the planned content ({}){hint}",
                             file.sha256
                         ));
                         continue;
@@ -1342,10 +1393,16 @@ impl Transaction {
         self.append_event(JournalEventKind::Committed, "", None)?;
         self.faults.hit(FaultPoint::AfterCommittedMarker)?;
 
-        // ---- Cleanup: backups are no longer needed after a clean commit. ----
+        // ---- Cleanup: backups and staged packages are no longer needed
+        // after a clean commit. Leaving the staging tree behind would grow
+        // the root on every update and could leak into a published bundle.
         self.faults.hit(FaultPoint::BeforeCleanup)?;
         let _ = std::fs::remove_dir_all(&self.backup_dir);
+        let _ = std::fs::remove_dir_all(&self.packages_dir);
 
+        // The commit is durable; this transaction will not touch the root
+        // again, so release the same-process writer slot now.
+        self.release_active_slot();
         Ok(CommittedInstall {
             transaction_id: self.tx_id.clone(),
             created,
@@ -1353,6 +1410,17 @@ impl Transaction {
             skipped,
             written,
         })
+    }
+
+    /// Remove this transaction from the same-process active-root registry.
+    fn release_active_slot(&self) {
+        let canonical = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        if let Ok(mut active) = active_tx_roots().lock() {
+            active.remove(&canonical);
+        }
     }
 
     /// Roll back using the journal (best effort, spec 05 §8.2). Consumes the
@@ -1368,6 +1436,7 @@ impl Transaction {
                     let _ = self.mark_needs_recovery(&error.to_string());
                     return Err(error);
                 }
+                self.release_active_slot();
                 Ok(())
             }
             Err(error) => {
@@ -1550,6 +1619,15 @@ impl Transaction {
                         std::fs::rename(&backup, &target)?;
                     } else {
                         let actual = compute_file_hash(&target).await?;
+                        if actual.eq_ignore_ascii_case(plan.old_hash.as_deref().unwrap_or_default())
+                        {
+                            // Already restored by a previous replay: this is
+                            // the desired end state. Drop any leftover backup
+                            // so repeated recovery converges instead of
+                            // demanding the new hash again.
+                            let _ = std::fs::remove_file(&backup);
+                            continue;
+                        }
                         if !actual.eq_ignore_ascii_case(new_hash) {
                             return Err(rollback_conflict(
                                 &path,
