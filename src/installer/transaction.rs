@@ -466,7 +466,7 @@ fn valid_legacy_receipt(path: &Path) -> Result<bool> {
 
 /// Validate a v2 extraction marker: name shape plus schema and source digest
 /// inside the file. v1 markers ("&lt;name&gt;-&lt;16hex&gt;.done") never validate, exactly
-/// as in `probe_extraction_marker`.
+/// using the same source fingerprint that legacy v2 markers used.
 fn valid_legacy_marker(path: &Path) -> Result<bool> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -494,7 +494,7 @@ fn valid_legacy_marker(path: &Path) -> Result<bool> {
     let Ok(marker) = serde_json::from_slice::<LegacyMarker>(&bytes) else {
         return Ok(false);
     };
-    Ok(marker.schema == super::EXTRACTION_MARKER_SCHEMA && marker.source_sha256.len() == 64)
+    Ok(marker.schema == "msvc-kit.extraction-marker.v2" && marker.source_sha256.len() == 64)
 }
 
 /// Detect legacy msvc-kit management without following links or swallowing
