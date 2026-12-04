@@ -2001,3 +2001,115 @@ async fn rollback_can_resume_after_each_restored_file() {
         b"original-bytes"
     );
 }
+
+/// §3 R production flow: with the Portable profile the selected-arch
+/// libraries and compiler survive, telemetry and non-selected SDK arch
+/// libraries are removed, and only the staging tree is touched.
+#[tokio::test]
+async fn portable_pruning_removes_only_telemetry_and_non_selected_arch_in_staging() {
+    // One payload carrying the MSVC telemetry + compiler and SDK libs for
+    // x64 (selected) and arm64 (not selected).
+    let entries: &[(&str, &[u8])] = &[
+        (
+            "VC/Tools/MSVC/14.44.34823/bin/Hostx64/x64/vctip.exe",
+            b"telemetry",
+        ),
+        (
+            "VC/Tools/MSVC/14.44.34823/bin/Hostx64/x64/cl.exe",
+            b"compiler",
+        ),
+        (
+            "Windows Kits/10/Lib/10.0.28000.0/um/x64/x64.lib",
+            b"x64-lib",
+        ),
+        (
+            "Windows Kits/10/Lib/10.0.28000.0/um/arm64/arm64.lib",
+            b"arm64-lib",
+        ),
+    ];
+    let fx = Fixture::new(entries);
+    let mut tx = transaction::Transaction::begin(&fx.root, "portable", FaultHook::none()).unwrap();
+    let tx_dir = tx.tx_dir().to_path_buf();
+    let mut staged = tx
+        .stage_package(
+            PKG,
+            std::slice::from_ref(&fx.payload),
+            &HashMap::new(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+    let context = msvc_kit::installer::pruning::PruningContext {
+        msvc_version: Some("14.44.34823".to_string()),
+        sdk_version: Some("10.0.28000.0".to_string()),
+        host: Some("Hostx64".to_string()),
+        target: Some("x64".to_string()),
+        selected_arches: ["x64"].iter().map(|a| a.to_string()).collect(),
+    };
+    let removed = tx
+        .prune_staged(
+            &mut staged,
+            msvc_kit::installer::pruning::PruningProfile::Portable,
+            &context,
+        )
+        .await
+        .unwrap();
+
+    // Exactly telemetry + the non-selected arch library are pruned.
+    let removed_paths: Vec<String> = removed
+        .iter()
+        .map(|a| a.relative.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(
+        removed_paths.iter().any(|p| p.ends_with("vctip.exe")),
+        "telemetry must be pruned: {removed_paths:?}"
+    );
+    assert!(
+        removed_paths.iter().any(|p| p.ends_with("arm64/arm64.lib")),
+        "non-selected arch lib must be pruned: {removed_paths:?}"
+    );
+    assert!(
+        !removed_paths
+            .iter()
+            .any(|p| p.ends_with("cl.exe") || p.ends_with("x64/x64.lib")),
+        "selected compiler/lib must be kept: {removed_paths:?}"
+    );
+
+    // Staged file list no longer offers the pruned bytes to the commit.
+    let staged_paths: Vec<String> = staged
+        .files
+        .iter()
+        .map(|f| f.relative.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(!staged_paths.iter().any(|p| p.ends_with("vctip.exe")));
+    assert!(!staged_paths.iter().any(|p| p.ends_with("arm64.lib")));
+    assert!(staged_paths.iter().any(|p| p.ends_with("cl.exe")));
+    assert!(staged_paths.iter().any(|p| p.ends_with("x64.lib")));
+
+    // The removals are journaled as file_removed events.
+    let journal = std::fs::read_to_string(tx_dir.join("journal.jsonl")).unwrap();
+    assert!(
+        journal.contains("file_removed"),
+        "pruning must be journaled"
+    );
+
+    // The commit publishes only the kept files into the root.
+    let merged = tx.merge(std::slice::from_ref(&staged)).unwrap();
+    tx.commit(&merged).await.unwrap();
+    assert!(fx
+        .root
+        .join("VC/Tools/MSVC/14.44.34823/bin/Hostx64/x64/cl.exe")
+        .is_file());
+    assert!(fx
+        .root
+        .join("Windows Kits/10/Lib/10.0.28000.0/um/x64/x64.lib")
+        .is_file());
+    assert!(!fx
+        .root
+        .join("VC/Tools/MSVC/14.44.34823/bin/Hostx64/x64/vctip.exe")
+        .exists());
+    assert!(!fx
+        .root
+        .join("Windows Kits/10/Lib/10.0.28000.0/um/arm64/arm64.lib")
+        .exists());
+}

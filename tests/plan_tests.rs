@@ -762,3 +762,48 @@ fn walkdir_files(root: &Path) -> Vec<PathBuf> {
     rec(root, &mut out);
     out
 }
+
+#[tokio::test]
+async fn check_only_revalidates_without_creating_root_or_downloading_payloads() {
+    let mut server = mockito::Server::new_async().await;
+    let payload = payload_bytes();
+    let payload_sha = compute_hash(&payload);
+    let vsman = msvc_manifest_body(
+        &format!("{}/payload", server.url()),
+        &payload_sha,
+        payload.len() as u64,
+    );
+    let vsman_sha = compute_hash(vsman.as_bytes());
+    let channel = channel_body(&format!("{}/manifest", server.url()), &vsman_sha);
+    let selector = serve_manifests(
+        &mut server,
+        &channel,
+        &vsman,
+        FetchCounts {
+            channel_full: 1,
+            vsman_full: 1,
+            vsman_304: 0,
+        },
+    )
+    .await;
+    // Any payload download during check-only fails the test.
+    forbid_payload(&mut server).await;
+
+    let cache = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    let plan = create_install_plan(&plan_options(&selector, cache.path(), &target))
+        .await
+        .unwrap();
+
+    let result = revalidate_plan(&plan, cache.path()).await.unwrap();
+    assert!(result.stale_reasons.is_empty(), "{result:?}");
+    assert!(
+        !target.exists(),
+        "check-only must not create the install root"
+    );
+    assert!(
+        !target.join("downloads").exists(),
+        "check-only must not create a payload cache under the root"
+    );
+}
