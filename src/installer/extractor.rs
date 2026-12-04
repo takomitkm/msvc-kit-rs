@@ -27,7 +27,7 @@ const MSI_MAX_RETRIES: u32 = 5;
 const MSI_RETRY_DELAY_MS: u64 = 2000;
 
 #[cfg(windows)]
-fn explain_windows_installer_code(code: Option<i32>) -> &'static str {
+pub(crate) fn explain_windows_installer_code(code: Option<i32>) -> &'static str {
     match code {
         Some(1603) => {
             "Windows Installer error 1603 is a generic fatal install/extract failure. For Windows SDK administrative extraction this is often caused by optional SDK MSI payloads, path length limits, or a locked target directory."
@@ -86,7 +86,7 @@ fn windows_short_path(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn msiexec_path_arg(path: &Path) -> String {
+pub(crate) fn msiexec_path_arg(path: &Path) -> String {
     let selected = prefer_shorter_path(path, windows_short_path(path));
     if selected != path {
         tracing::debug!(
