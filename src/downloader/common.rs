@@ -14,7 +14,7 @@ use tokio::{io::AsyncWriteExt, sync::RwLock, time::sleep};
 use tracing::{debug, warn};
 
 use super::hash::compute_file_hash;
-use super::progress::{BoxedProgressHandler, IndicatifProgressHandler};
+use super::progress::{noop_progress_handler, BoxedProgressHandler, IndicatifProgressHandler};
 use super::traits::BoxedCacheManager;
 use super::{DownloadIndex, DownloadOptions, DownloadStatus, IndexEntry, Package, PackagePayload};
 use crate::constants::download as dl_const;
@@ -40,6 +40,8 @@ struct PayloadResult {
     path: PathBuf,
     transferred: u64,
     outcome: PayloadOutcome,
+    /// Verified SHA256 of the published bytes (official digest when present).
+    sha256: Option<String>,
 }
 
 impl CommonDownloader {
@@ -102,6 +104,22 @@ impl CommonDownloader {
         download_dir: &Path,
         component_name: &str,
     ) -> Result<Vec<PathBuf>> {
+        let (files, _digests) = self
+            .download_packages_with_digests(packages, download_dir, component_name)
+            .await?;
+        Ok(files)
+    }
+
+    /// Like [`Self::download_packages`] but also returns the verified SHA256
+    /// of each published payload keyed by its absolute path. The installer
+    /// uses this to pass official digests into the transaction without
+    /// widening the public `InstallInfo` shape.
+    pub(crate) async fn download_packages_with_digests(
+        &self,
+        packages: &[Package],
+        download_dir: &Path,
+        component_name: &str,
+    ) -> Result<(Vec<PathBuf>, std::collections::HashMap<PathBuf, String>)> {
         let mut all_payloads: Vec<PackagePayload> = Vec::new();
         for payload in packages.iter().flat_map(|package| &package.payloads) {
             payload_path(download_dir, &payload.file_name)?;
@@ -152,6 +170,8 @@ impl CommonDownloader {
         let mut current_concurrency = max_concurrency;
 
         let mut downloaded_files = Vec::with_capacity(all_payloads.len());
+        let mut digests: std::collections::HashMap<PathBuf, String> =
+            std::collections::HashMap::new();
         let mut index_pos = 0;
 
         // Track consecutive low-throughput batches for smarter adaptation
@@ -200,6 +220,9 @@ impl CommonDownloader {
                             }
                         }
 
+                        if let Some(hash) = r.sha256.clone() {
+                            digests.insert(r.path.clone(), hash);
+                        }
                         downloaded_files.push(r.path);
                         batch_bytes += r.transferred;
                     }
@@ -254,7 +277,48 @@ impl CommonDownloader {
             skipped.load(Ordering::Relaxed),
         );
 
-        Ok(downloaded_files)
+        Ok((downloaded_files, digests))
+    }
+
+    /// Download an exact set of payloads pinned by an install plan, verifying
+    /// each against its declared SHA256 and rejecting any payload without a
+    /// digest. This is the apply path: it never re-resolves "latest" and only
+    /// fetches the URLs the plan recorded.
+    pub(crate) async fn download_exact_payloads(
+        &self,
+        payloads: &[PackagePayload],
+        download_dir: &Path,
+        component_name: &str,
+    ) -> Result<(Vec<PathBuf>, std::collections::HashMap<PathBuf, String>)> {
+        for payload in payloads {
+            if payload.sha256.as_ref().is_none_or(|digest| {
+                digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                return Err(MsvcKitError::Config(format!(
+                    "Install plan payload {} has no valid official SHA256",
+                    payload.file_name
+                )));
+            }
+        }
+        let progress = noop_progress_handler();
+        let mut files = Vec::with_capacity(payloads.len());
+        let mut digests = std::collections::HashMap::new();
+        for payload in payloads {
+            let path = payload_path(download_dir, &payload.file_name)?;
+            if let Some(parent) = path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let (hash, _size) =
+                download_file_with_streaming_hash(&self.client, payload, &path, &progress, true)
+                    .await?;
+            digests.insert(path.clone(), hash);
+            files.push(path);
+        }
+        tracing::info!(
+            "Downloaded {} pinned {component_name} payloads",
+            files.len()
+        );
+        Ok((files, digests))
     }
 }
 
@@ -296,29 +360,6 @@ fn same_source(entry: &IndexEntry, payload: &PackagePayload) -> bool {
             (None, None) => true,
             _ => false,
         }
-}
-
-/// Map every payload of the given packages to its *official* SHA256.
-///
-/// The returned map is keyed by the payload's path inside `download_dir`
-/// (the same path [`payload_path`] produces, and therefore the same path
-/// `download_packages` writes to). Payloads without an official digest are
-/// omitted: the caller decides whether their absence is fatal.
-pub(crate) fn official_digests_by_path(
-    packages: &[Package],
-    download_dir: &Path,
-) -> Result<std::collections::HashMap<PathBuf, String>> {
-    let mut digests = std::collections::HashMap::new();
-    for payload in packages.iter().flat_map(|package| &package.payloads) {
-        let Some(digest) = payload.sha256.as_ref() else {
-            continue;
-        };
-        digests.insert(
-            payload_path(download_dir, &payload.file_name)?,
-            digest.clone(),
-        );
-    }
-    Ok(digests)
 }
 
 /// Cached bytes are evidence only after checking current source identity and disk contents.
@@ -417,7 +458,7 @@ async fn download_single_payload_with_handler(
         index
             .write()
             .await
-            .mark_completed(payload, file_path.clone(), Some(hash))
+            .mark_completed(payload, file_path.clone(), Some(hash.clone()))
             .await?;
         progress.on_progress(payload.size);
         progress.on_file_complete(&payload.file_name, "cached");
@@ -425,6 +466,7 @@ async fn download_single_payload_with_handler(
             path: file_path,
             transferred: 0,
             outcome: PayloadOutcome::Skipped,
+            sha256: Some(hash),
         });
     }
     progress.on_file_start(&payload.file_name, payload.size);
@@ -434,13 +476,14 @@ async fn download_single_payload_with_handler(
     index
         .write()
         .await
-        .mark_completed(payload, file_path.clone(), Some(hash))
+        .mark_completed(payload, file_path.clone(), Some(hash.clone()))
         .await?;
     progress.on_file_complete(&payload.file_name, "downloaded");
     Ok(PayloadResult {
         path: file_path,
         transferred: actual_size,
         outcome: PayloadOutcome::Downloaded,
+        sha256: Some(hash),
     })
 }
 

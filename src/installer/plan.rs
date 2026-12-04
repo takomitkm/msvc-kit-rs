@@ -1110,6 +1110,145 @@ fn available_space(_path: &Path) -> Option<u64> {
     None
 }
 
+/// Outcome of applying an install plan.
+#[derive(Debug, Clone)]
+pub struct ApplyReport {
+    pub plan_id: String,
+    /// Components whose payloads were downloaded and committed.
+    pub installed: Vec<String>,
+    /// Absolute payload paths downloaded (and their verified digests).
+    pub payloads: Vec<(PathBuf, String)>,
+}
+
+/// Apply a recorded install plan by downloading exactly the payloads it pins
+/// (never re-resolving "latest") and installing them through journaled
+/// transactions with the plan's digests.
+///
+/// The full payload set for every included component is downloaded and verified
+/// before any toolchain mutation; a mismatch or a missing digest aborts before
+/// the install root is touched.
+pub async fn apply_install_plan(
+    plan: &InstallPlanDocument,
+    http_client: Option<reqwest::Client>,
+) -> Result<ApplyReport> {
+    apply_install_plan_with_cache(plan, http_client, None).await
+}
+
+/// Apply a plan, optionally using `cache_root` instead of the plan's target
+/// root for payload downloads (`--no-cache`). The install itself still lands
+/// in the plan's recorded target root.
+pub async fn apply_install_plan_with_cache(
+    plan: &InstallPlanDocument,
+    http_client: Option<reqwest::Client>,
+    cache_root: Option<&Path>,
+) -> Result<ApplyReport> {
+    let target_root = PathBuf::from(&plan.observations.target_root);
+    let host = plan.request.host_arch.clone();
+    let target = plan
+        .request
+        .target_arches
+        .first()
+        .cloned()
+        .ok_or_else(|| MsvcKitError::Config("install plan has no target arch".to_string()))?;
+
+    let client = http_client.unwrap_or_else(crate::downloader::create_http_client);
+    let options = crate::downloader::DownloadOptions {
+        target_dir: target_root.clone(),
+        ..Default::default()
+    };
+    let downloader = crate::downloader::CommonDownloader::with_client(options, client);
+
+    // Download every pinned payload for each included component into the cache
+    // directory the plan expects, verifying digests up front.
+    let mut per_component: Vec<(&str, PathBuf, Vec<crate::downloader::PackagePayload>)> =
+        Vec::new();
+    for (slug, version) in [
+        ("msvc", plan.resolved.msvc_version.clone()),
+        ("sdk", plan.resolved.sdk_version.clone()),
+    ] {
+        let Some(version) = version else { continue };
+        let payloads: Vec<crate::downloader::PackagePayload> = plan
+            .resolved
+            .payloads
+            .iter()
+            .filter(|payload| payload.component == slug)
+            .map(|payload| crate::downloader::PackagePayload {
+                file_name: payload.file_name.clone(),
+                url: payload.url.clone(),
+                size: payload.size,
+                sha256: payload.sha256.clone(),
+            })
+            .collect();
+        if payloads.is_empty() {
+            continue;
+        }
+        let dir = match cache_root {
+            Some(root) => root
+                .join("downloads")
+                .join(slug)
+                .join(version.replace('.', "_")),
+            None => planned_download_dir(&target_root, slug, &version, &host, &target),
+        };
+        tokio::fs::create_dir_all(&dir).await?;
+        per_component.push((slug, dir, payloads));
+    }
+
+    // Verify the planned set is exactly what the plan pins before downloading.
+    for (slug, _dir, payloads) in &per_component {
+        let expected = plan
+            .resolved
+            .payloads
+            .iter()
+            .filter(|payload| payload.component == *slug)
+            .count();
+        if expected != payloads.len() {
+            return Err(MsvcKitError::Other(format!(
+                "Install plan mismatch for {slug}: {expected} pinned payloads vs {} prepared",
+                payloads.len()
+            )));
+        }
+    }
+
+    let mut report = ApplyReport {
+        plan_id: plan.plan_id.clone(),
+        installed: Vec::new(),
+        payloads: Vec::new(),
+    };
+
+    for (slug, dir, payloads) in &per_component {
+        let (files, digests) = downloader
+            .download_exact_payloads(payloads, dir, slug)
+            .await?;
+        // Reject any extra/missing file the plan did not pin.
+        verify_downloaded_against_plan(slug, &files, plan).await?;
+
+        let mut info = crate::installer::InstallInfo {
+            component_type: slug.to_string(),
+            version: plan
+                .resolved
+                .msvc_version
+                .clone()
+                .or_else(|| plan.resolved.sdk_version.clone())
+                .unwrap_or_default(),
+            install_path: target_root.clone(),
+            downloaded_files: files.clone(),
+            arch: target.parse().map_err(MsvcKitError::Other)?,
+        };
+
+        if *slug == "msvc" {
+            crate::installer::extract_and_finalize_msvc_with_digests(&mut info, &digests).await?;
+        } else {
+            crate::installer::extract_and_finalize_sdk_with_digests(&info, &digests).await?;
+        }
+        for (path, digest) in &digests {
+            report.payloads.push((path.clone(), digest.clone()));
+        }
+        report.installed.push(slug.to_string());
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod golden_tests {
     use super::*;

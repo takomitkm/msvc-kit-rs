@@ -25,6 +25,9 @@ use crate::error::{MsvcKitError, Result};
 use crate::storage::atomic_write;
 
 pub(crate) const BLOBS_DIR: &str = "blobs/sha256";
+
+/// Monotonic suffix so concurrent imports never share a partial file.
+static PARTIAL_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 const PARTIAL_DIR: &str = "partial";
 const QUARANTINE_DIR: &str = "quarantine";
 const INDEX_FILE: &str = "cache.redb";
@@ -207,23 +210,39 @@ impl BlobStore {
         let digest = compute_file_hash(path).await?;
         let size = tokio::fs::metadata(path).await?.len();
         let blob = self.blob_path(&digest);
+        // An existing blob is trusted only if its bytes still hash to the
+        // digest; a corrupted/mismatched blob is quarantined and republished
+        // instead of being reported AlreadyPresent.
         if blob.is_file() {
-            self.record_source(
-                &digest,
-                BlobSourceRef {
-                    path: path.to_path_buf(),
-                    size,
-                    recorded_at: chrono::Utc::now().to_rfc3339(),
-                },
-            )
-            .await?;
-            return Ok(ImportOutcome::AlreadyPresent { digest, size });
+            let existing = compute_file_hash(&blob).await?;
+            if existing.eq_ignore_ascii_case(&digest) {
+                self.record_source(
+                    &digest,
+                    BlobSourceRef {
+                        path: path.to_path_buf(),
+                        size,
+                        recorded_at: chrono::Utc::now().to_rfc3339(),
+                    },
+                )
+                .await?;
+                return Ok(ImportOutcome::AlreadyPresent { digest, size });
+            }
+            let _ = self.verify_blob(&digest).await?;
         }
 
-        // Stream to a .part, fsync, then atomically publish. Concurrent
-        // imports converge: same digest means identical bytes, so either
-        // publisher's outcome is correct.
-        let partial = self.root.join(PARTIAL_DIR).join(format!("{digest}.part"));
+        // Each import streams to its own exclusive temp file so concurrent
+        // imports of the same digest never share a partial. After copying we
+        // re-hash the bytes we actually wrote and only publish on a match, so
+        // a source mutated mid-copy can never be published under a stale
+        // digest.
+        let partial = self.root.join(PARTIAL_DIR).join(format!(
+            "{digest}.{}-{}.part",
+            std::process::id(),
+            PARTIAL_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        if let Some(parent) = partial.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
         tokio::fs::copy(path, &partial)
             .await
             .map_err(|error| MsvcKitError::Other(format!("copy to partial failed: {error}")))?;
@@ -234,12 +253,26 @@ impl BlobStore {
             .sync_all()
             .await
             .map_err(|error| MsvcKitError::Other(format!("partial sync failed: {error}")))?;
+        let written = compute_file_hash(&partial).await?;
+        if !written.eq_ignore_ascii_case(&digest) {
+            let _ = tokio::fs::remove_file(&partial).await;
+            return Err(MsvcKitError::Other(format!(
+                "Refusing to publish {digest}: source changed during import (got {written})"
+            )));
+        }
         if let Some(parent) = blob.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
         if tokio::fs::rename(&partial, &blob).await.is_err() {
             let _ = tokio::fs::remove_file(&partial).await;
-            if !blob.is_file() {
+            // A concurrent publisher may have won the race; accept it only if
+            // the published bytes verify.
+            let published = if blob.is_file() {
+                compute_file_hash(&blob).await?
+            } else {
+                String::new()
+            };
+            if !published.eq_ignore_ascii_case(&digest) {
                 return Err(MsvcKitError::Other(format!(
                     "Failed to publish blob {digest}: concurrent publication conflicted"
                 )));
@@ -357,10 +390,20 @@ pub struct GcReport {
 
 /// Synchronous mark-and-sweep body (runs on the blocking pool).
 fn gc_sync(root: &Path, db: &Database, dry_run: bool) -> Result<GcReport> {
-    let pins: BlobPins = std::fs::read(root.join(PINS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    // Fail closed: a corrupt/unreadable pins.json must abort GC in both
+    // dry-run and apply modes. Treating it as "no pins" would sweep blobs
+    // that are still referenced by an install/plan/lock.
+    let pins: BlobPins = match std::fs::read(root.join(PINS_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+            MsvcKitError::Database(format!(
+                "pins.json is corrupt ({}): {} - refusing to GC",
+                root.join(PINS_FILE).display(),
+                error
+            ))
+        })?,
+        Err(ref io_error) if io_error.kind() == std::io::ErrorKind::NotFound => BlobPins::default(),
+        Err(error) => return Err(MsvcKitError::Io(error)),
+    };
     let now = chrono::Utc::now().timestamp();
     let mut report = GcReport::default();
 
@@ -445,18 +488,39 @@ fn blob_path_at(root: &Path, digest: &str) -> PathBuf {
 }
 
 fn list_blobs_at(root: &Path) -> Result<Vec<(String, u64)>> {
+    // Only real directories and regular files are enumerated: a symlink or
+    // junction planted in the store must not redirect the sweep outside it,
+    // and a name whose shard does not match its first two hex chars is not a
+    // blob this store owns.
     let mut out = Vec::new();
     let blobs = root.join(BLOBS_DIR);
-    for shard in std::fs::read_dir(&blobs)? {
+    let shards = match std::fs::read_dir(&blobs) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(error) => return Err(error.into()),
+    };
+    for shard in shards {
         let shard = shard?;
-        if !shard.path().is_dir() {
+        let shard_meta = std::fs::symlink_metadata(shard.path())?;
+        if !shard_meta.is_dir() || shard_meta.file_type().is_symlink() {
             continue;
         }
+        let shard_name = shard.file_name().to_string_lossy().to_ascii_lowercase();
         for entry in std::fs::read_dir(shard.path())? {
             let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-            out.push((name.to_ascii_lowercase(), size));
+            let meta = std::fs::symlink_metadata(entry.path())?;
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            // 64 hex chars and the shard must be its first two chars.
+            if name.len() != 64
+                || !name.bytes().all(|b| b.is_ascii_hexdigit())
+                || name[..2] != shard_name
+            {
+                continue;
+            }
+            out.push((name, meta.len()));
         }
     }
     out.sort();
@@ -626,5 +690,72 @@ mod tests {
             BlobStore::validate_digest(&format!("sha256:{valid}")).unwrap(),
             valid
         );
+    }
+
+    #[tokio::test]
+    async fn gc_refuses_invalid_pins_without_mutation() {
+        let (dir, store) = store();
+        let source = write_source(dir.path(), "payload.vsix", b"bytes");
+        let ImportOutcome::Imported { digest, .. } = store.import_file(&source).await.unwrap()
+        else {
+            panic!()
+        };
+        std::fs::remove_file(&source).unwrap();
+        // Corrupt the pins document; GC must refuse rather than treat it as
+        // "no pins" and sweep the (possibly pinned) blob.
+        std::fs::write(store.root().join(PINS_FILE), b"{not json").unwrap();
+        let before = store.list_blobs().unwrap();
+        let err = store.gc(false).await.unwrap_err();
+        assert!(err.to_string().to_lowercase().contains("pins"), "{err}");
+        let err_dry = store.gc(true).await.unwrap_err();
+        assert!(
+            err_dry.to_string().to_lowercase().contains("pins"),
+            "{err_dry}"
+        );
+        assert_eq!(before, store.list_blobs().unwrap(), "store unchanged");
+        assert!(store.contains_blob(&digest));
+    }
+
+    #[tokio::test]
+    async fn gc_ignores_non_owned_shard_entries() {
+        let (_dir, store) = store();
+        // Plant a file directly under blobs/sha256/ whose name does not match
+        // a 64-hex digest, plus a wrong-shard name; neither is a blob this
+        // store owns, so GC must not touch them.
+        let blobs = store.root().join(BLOBS_DIR);
+        std::fs::create_dir_all(blobs.join("zz")).unwrap();
+        let foreign = blobs.join("zz").join("not-a-digest.txt");
+        std::fs::write(&foreign, b"keep me").unwrap();
+        let wrong_shard = blobs.join("zz").join("aa".repeat(32));
+        std::fs::write(&wrong_shard, b"wrong shard").unwrap();
+        store.gc(false).await.unwrap();
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"keep me");
+        assert_eq!(std::fs::read(&wrong_shard).unwrap(), b"wrong shard");
+    }
+
+    #[tokio::test]
+    async fn concurrent_import_publishes_verified_blob() {
+        let (dir, store) = store();
+        let a = write_source(dir.path(), "a.vsix", b"same content");
+        let b = write_source(dir.path(), "b.vsix", b"same content");
+        let store_a = store.clone();
+        let store_b = store.clone();
+        let (ra, rb) = tokio::join!(async move { store_a.import_file(&a).await }, async move {
+            store_b.import_file(&b).await
+        },);
+        ra.unwrap();
+        rb.unwrap();
+        let blobs = store.list_blobs().unwrap();
+        assert_eq!(blobs.len(), 1, "exactly one published blob");
+        let (digest, _) = &blobs[0];
+        assert!(store.verify_blob(digest).await.unwrap(), "blob verifies");
+        // No shared partial left behind.
+        let partials = store
+            .root()
+            .join(PARTIAL_DIR)
+            .read_dir()
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(partials, 0, "no leftover partial files");
     }
 }

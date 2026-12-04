@@ -4,14 +4,14 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use sha2::Digest;
 
-#[cfg(windows)]
-use super::msi::{MsiexecBackend, SystemRunner};
 use super::path_safety::{
     oversized_archive_error, oversized_entry_error, unsafe_entry_error, PathOccupancy,
     SafeRelativePath, MAX_ARCHIVE_OUTPUT_BYTES, MAX_ENTRY_BYTES,
@@ -19,7 +19,15 @@ use super::path_safety::{
 use crate::constants::{extraction as ext_const, progress as progress_const};
 use crate::error::{MsvcKitError, Result};
 
-pub(crate) fn explain_windows_installer_code(code: Option<i32>) -> &'static str {
+#[cfg(windows)]
+/// Maximum retries for MSI extraction when encountering error 1618
+const MSI_MAX_RETRIES: u32 = 5;
+/// Delay between retries in milliseconds
+#[cfg(windows)]
+const MSI_RETRY_DELAY_MS: u64 = 2000;
+
+#[cfg(windows)]
+fn explain_windows_installer_code(code: Option<i32>) -> &'static str {
     match code {
         Some(1603) => {
             "Windows Installer error 1603 is a generic fatal install/extract failure. For Windows SDK administrative extraction this is often caused by optional SDK MSI payloads, path length limits, or a locked target directory."
@@ -78,7 +86,7 @@ fn windows_short_path(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-pub(crate) fn msiexec_path_arg(path: &Path) -> String {
+fn msiexec_path_arg(path: &Path) -> String {
     let selected = prefer_shorter_path(path, windows_short_path(path));
     if selected != path {
         tracing::debug!(
@@ -94,6 +102,59 @@ pub(crate) fn msiexec_path_arg(path: &Path) -> String {
     // fallback above is not sufficient on its own. Normalize the final argument
     // to backslashes so both the package path and TARGETDIR are always openable.
     selected.to_string_lossy().replace('/', "\\")
+}
+
+/// Build the exact `msiexec` argument vector for administrative extraction.
+///
+/// One `TARGETDIR=` prefix and a verbose log are mandatory: a double prefix
+/// fails with Error 1606 and a missing log hides MAX_PATH failures.
+#[cfg(windows)]
+fn msiexec_args(msi_path: &Path, target_dir: &Path, log_path: &Path) -> Vec<String> {
+    vec![
+        "/a".to_string(),
+        msiexec_path_arg(msi_path),
+        "/qn".to_string(),
+        format!("TARGETDIR={}", msiexec_path_arg(target_dir)),
+        "/L*V".to_string(),
+        msiexec_path_arg(log_path),
+    ]
+}
+
+#[cfg(windows)]
+fn format_msiexec_failure(
+    status: std::process::ExitStatus,
+    file_name: &str,
+    msi_path: &Path,
+    target_dir: &Path,
+    log_path: &Path,
+) -> String {
+    let code = status.code();
+    let mut message = format!(
+        "msiexec failed with status: {} for {}\n{}\nSource MSI: {}\nTarget directory: {}\nVerbose log: {}",
+        status,
+        file_name,
+        explain_windows_installer_code(code),
+        msi_path.display(),
+        target_dir.display(),
+        log_path.display()
+    );
+
+    match code {
+        Some(1603) => message.push_str(
+            "\nNext steps: retry with a shorter --target-dir such as C:\\msvc-kit, make sure antivirus or another installer is not locking the target directory, then rerun the command.",
+        ),
+        Some(1619) => message.push_str(
+            "\nNext steps: delete the downloads/sdk cache for this SDK version and rerun so the MSI and its adjacent CAB source files are downloaded together.",
+        ),
+        Some(1618) => message.push_str(
+            "\nNext steps: wait for Windows Update or another installer to finish, then rerun msvc-kit.",
+        ),
+        _ => message.push_str(
+            "\nNext steps: rerun with RUST_LOG=debug for more context, or try a shorter target directory and a fresh download cache.",
+        ),
+    }
+
+    message
 }
 
 pub(crate) fn inner_progress_enabled() -> bool {
@@ -160,9 +221,12 @@ fn extract_vsix_sync(vsix_path: &Path, target_dir: &Path, show_progress: bool) -
     // target tree untouched, and duplicate collision keys are resolved
     // upfront: equal bytes deduplicate, differing bytes are a hard conflict.
     // (Byte-identical duplicate names are already refused by the zip reader.)
+    // Keep one archive handle for both passes: pass 2 reads by the same
+    // indices that were validated here, so a changed file cannot swap in a
+    // different entry between validation and write.
+    let file = File::open(vsix_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
     let (total_bytes, planned_dirs, planned_files) = {
-        let file = File::open(vsix_path)?;
-        let mut archive = zip::ZipArchive::new(file)?;
         let mut total = 0u64;
         let mut occupancy = PathOccupancy::default();
         let mut seen: HashMap<String, (String, String)> = HashMap::new();
@@ -258,11 +322,9 @@ fn extract_vsix_sync(vsix_path: &Path, target_dir: &Path, show_progress: bool) -
         None
     };
 
-    // Pass 2: write. Only entries that survived pass-1 deduplication remain,
-    // so every write is a first occurrence and nothing is overwritten.
-    let file = File::open(vsix_path)?;
-    let mut archive = zip::ZipArchive::new(file)?;
-
+    // Pass 2: write using the same archive handle and validated indices.
+    // Only entries that survived pass-1 deduplication remain, so every write
+    // is a first occurrence and nothing is overwritten.
     for safe in &planned_dirs {
         let out_path = target_dir.join(safe.to_path_buf());
         // G-6 (R7): refuse to create a directory through a pre-existing
@@ -310,130 +372,26 @@ fn extract_vsix_sync(vsix_path: &Path, target_dir: &Path, show_progress: bool) -
 /// Extract an MSI file
 ///
 /// On Windows, uses msiexec. On other platforms, attempts to use msitools.
-///
-/// `expected_sha256` is the *official* digest of the MSI payload. When it is
-/// supplied, the file is re-hashed immediately before the installer runs and
-/// a mismatch aborts the extraction. G-4 (R3) requires the production install
-/// path to always supply it: the download-time verification and the msiexec
-/// invocation are separate moments, and a payload replaced in between must
-/// not reach the installer.
 pub(crate) async fn extract_msi_with_progress(
     msi_path: &Path,
     target_dir: &Path,
     show_progress: bool,
-    expected_sha256: Option<&str>,
 ) -> Result<()> {
     let msi_path = msi_path.to_path_buf();
     let target_dir = target_dir.to_path_buf();
-    let expected_sha256 = expected_sha256.map(str::to_string);
 
-    tokio::task::spawn_blocking(move || {
-        extract_msi_sync(
-            &msi_path,
-            &target_dir,
-            show_progress,
-            expected_sha256.as_deref(),
-        )
-    })
-    .await
-    .map_err(|e| MsvcKitError::Other(format!("Task join error: {}", e)))??;
+    tokio::task::spawn_blocking(move || extract_msi_sync(&msi_path, &target_dir, show_progress))
+        .await
+        .map_err(|e| MsvcKitError::Other(format!("Task join error: {}", e)))??;
 
     Ok(())
 }
 
 pub async fn extract_msi(msi_path: &Path, target_dir: &Path) -> Result<()> {
-    extract_msi_with_progress(msi_path, target_dir, inner_progress_enabled(), None).await
+    extract_msi_with_progress(msi_path, target_dir, inner_progress_enabled()).await
 }
 
-/// Rust `std::fs` supports long paths on Windows (it uses the verbatim
-/// `\\?\` form internally), but `msiexec` does not: Windows Installer
-/// cannot create files beyond MAX_PATH (260). SDK 10.0.28000 contains
-/// WinMD Reference payloads ~187 characters deep, so extraction under a
-/// deep staging root (`.msvc-kit/transactions/<id>/packages/<pkg>`) fails
-/// with Error 1304 -> 1603.
-///
-/// When the target path is long enough for the deepest known payload to
-/// overflow, extract into a short temp root first and move the tree into
-/// place with `std::fs` (long-path safe). Threshold 70 leaves ~12 chars of
-/// headroom for a 187-character payload.
-#[cfg(windows)]
-const MSI_LONG_PATH_THRESHOLD: usize = 70;
-
-/// Conservative upper bound for SDK 28000's deepest payload path
-/// (`Windows Kits\10\References\10.0.28000.0\<Contract>\<version>\<winmd>`).
-#[cfg(windows)]
-const MSI_MAX_DEEP_PAYLOAD: usize = 200;
-
-#[cfg(windows)]
-fn needs_short_msi_root(target_dir: &Path) -> bool {
-    target_dir.to_string_lossy().len() > MSI_LONG_PATH_THRESHOLD
-}
-
-/// Pick a short extraction root for msiexec when the real target is too
-/// deep for Windows Installer. Prefer the target volume's root (`D:\mk…`):
-/// a short name on the same volume makes the later relocation a rename
-/// instead of a cross-volume copy. Fall back to the system temp dir when
-/// the volume root is not writable (standard users on the system drive).
-#[cfg(windows)]
-fn short_msi_root(target_dir: &Path) -> Option<PathBuf> {
-    if !needs_short_msi_root(target_dir) {
-        return None;
-    }
-    let stamp = format!(
-        "mk{}-{:x}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    );
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(volume_root) = target_dir.ancestors().last() {
-        candidates.push(volume_root.join(&stamp));
-    }
-    candidates.push(std::env::temp_dir().join(&stamp));
-    for candidate in candidates {
-        // Leave headroom for the deepest payload plus a separator.
-        if candidate.to_string_lossy().len() + MSI_MAX_DEEP_PAYLOAD >= 260 {
-            continue;
-        }
-        if std::fs::create_dir_all(&candidate).is_ok() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-/// Move every entry of `from` into `to`, creating directories as needed.
-/// `std::fs::rename` across volumes fails, so fall back to copy + delete.
-#[cfg(windows)]
-fn move_tree(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to)?;
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
-        let source = entry.path();
-        let destination = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            move_tree(&source, &destination)?;
-        } else {
-            if destination.exists() {
-                std::fs::remove_file(&destination)?;
-            }
-            if std::fs::rename(&source, &destination).is_err() {
-                std::fs::copy(&source, &destination)?;
-                std::fs::remove_file(&source)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn extract_msi_sync(
-    msi_path: &Path,
-    target_dir: &Path,
-    show_progress: bool,
-    expected_sha256: Option<&str>,
-) -> Result<()> {
+fn extract_msi_sync(msi_path: &Path, target_dir: &Path, show_progress: bool) -> Result<()> {
     let file_name = msi_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -463,29 +421,56 @@ fn extract_msi_sync(
 
     #[cfg(windows)]
     {
-        let runner = SystemRunner;
-        let backend = MsiexecBackend::new(&runner);
-        // Windows Installer cannot write beyond MAX_PATH; if the real target
-        // is too deep, extract into a short temp root and move the tree into
-        // place afterwards (std::fs handles long paths).
-        let short_root = short_msi_root(target_dir);
-        let staging_target = short_root.as_deref().unwrap_or(target_dir);
-        let outcome = backend.extract(msi_path, staging_target, expected_sha256);
-        let outcome = match (outcome, short_root.as_deref()) {
-            (Ok(()), Some(temp)) => move_tree(temp, target_dir)
-                .and_then(|()| std::fs::remove_dir_all(temp).map_err(MsvcKitError::from)),
-            (Ok(()), None) => Ok(()),
-            (Err(error), Some(temp)) => {
-                let _ = std::fs::remove_dir_all(temp);
-                Err(error)
+        use std::process::Command;
+
+        let log_path = msi_path.with_file_name(format!("msvc-kit-{file_name}.log"));
+        let args = msiexec_args(msi_path, target_dir, &log_path);
+
+        // Retry loop for handling error 1618 (another installation in progress)
+        // This can happen if system Windows Installer is busy with other operations
+        let mut last_error = None;
+        for attempt in 1..=MSI_MAX_RETRIES {
+            let status = Command::new("msiexec").args(&args).status()?;
+
+            if status.success() {
+                if let Some(pb) = pb {
+                    pb.finish_with_message(format!("MSI extracted: {}", file_name));
+                }
+                return Ok(());
             }
-            (Err(error), None) => Err(error),
-        };
-        if let Err(error) = outcome {
+
+            // Check for error 1618 (another installation in progress)
+            // This can still happen if system-level installers are running
+            if let Some(code) = status.code() {
+                if code == 1618 && attempt < MSI_MAX_RETRIES {
+                    tracing::warn!(
+                        "msiexec returned 1618 (another installation in progress) for {}, retry {}/{}",
+                        file_name,
+                        attempt,
+                        MSI_MAX_RETRIES
+                    );
+                    if let Some(pb) = pb.as_ref() {
+                        pb.set_message(format!(
+                            "msiexec waiting (retry {}/{}) {}",
+                            attempt, MSI_MAX_RETRIES, file_name
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(MSI_RETRY_DELAY_MS));
+                    continue;
+                }
+            }
+
+            last_error = Some(status);
+            break;
+        }
+
+        if let Some(status) = last_error {
             if let Some(pb) = pb.as_ref() {
                 pb.abandon_with_message(format!("msiexec failed: {}", file_name));
             }
-            return Err(error);
+            return Err(MsvcKitError::Other(format_msiexec_failure(
+                status, &file_name, msi_path, target_dir, &log_path,
+            )));
         }
     }
 
@@ -493,19 +478,6 @@ fn extract_msi_sync(
     {
         // On non-Windows, try using msitools (msiextract)
         use std::process::Command;
-
-        // G-4 (R3): the same pre-execution digest check the Windows backend
-        // performs, so the guarantee holds on every platform.
-        if let Some(expected) = expected_sha256 {
-            let actual = super::msi::sha256_file(msi_path)?;
-            if !actual.eq_ignore_ascii_case(expected) {
-                return Err(MsvcKitError::HashMismatch {
-                    file: msi_path.display().to_string(),
-                    expected: expected.to_string(),
-                    actual,
-                });
-            }
-        }
 
         let status = Command::new("msiextract")
             .args([
@@ -524,25 +496,25 @@ fn extract_msi_sync(
                 if let Some(pb) = pb {
                     pb.finish_with_message(format!("MSI extracted: {}", file_name));
                 }
-                return Ok(());
+                Ok(())
             }
             Ok(s) => {
                 if let Some(pb) = pb.as_ref() {
                     pb.abandon_with_message("msiextract failed");
                 }
-                return Err(MsvcKitError::Other(format!(
+                Err(MsvcKitError::Other(format!(
                     "msiextract failed with status: {}",
                     s
-                )));
+                )))
             }
             Err(e) => {
                 if let Some(pb) = pb.as_ref() {
                     pb.abandon_with_message("msiextract failed");
                 }
-                return Err(MsvcKitError::Other(format!(
+                Err(MsvcKitError::Other(format!(
                     "Failed to run msiextract (is msitools installed?): {}",
                     e
-                )));
+                )))
             }
         }
     }
@@ -704,6 +676,7 @@ mod tests {
     #[allow(unused_imports)]
     use tempfile::TempDir;
 
+    #[cfg(windows)]
     #[test]
     fn test_windows_installer_code_explanations() {
         assert!(explain_windows_installer_code(Some(1603)).contains("fatal"));
@@ -711,66 +684,6 @@ mod tests {
         assert!(explain_windows_installer_code(Some(1619)).contains("could not be opened"));
         assert!(explain_windows_installer_code(Some(1620)).contains("not a valid"));
         assert!(explain_windows_installer_code(None).contains("non-zero"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn test_needs_short_msi_root() {
-        // Deep staging roots (transactions/<id>/packages/<pkg>) overflow
-        // MAX_PATH with SDK 28000's ~187-character Reference payloads.
-        let deep = Path::new(
-            r"D:\b\.msvc-kit\transactions\20261123T175756-181b01dbe972\packages\sdk-a9d0df18",
-        );
-        assert!(needs_short_msi_root(deep));
-        let shallow = Path::new(r"D:\msvc");
-        assert!(!needs_short_msi_root(shallow));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn test_transaction_staging_overflows_max_path_but_short_root_fits() {
-        // Regression for the SDK 10.0.28000 CI failures: extracting straight
-        // into the transaction staging directory made the deepest Reference
-        // WinMD path cross MAX_PATH (Error 1304 -> exit 1603). A short root
-        // must leave enough headroom for the same payload.
-        const MAX_PATH: usize = 260;
-        let staging = Path::new(
-            r"D:\b\.msvc-kit\transactions\20261123T175756-181b01dbe972\packages\sdk-a9d0df18",
-        );
-        // The code reserves MSI_MAX_DEEP_PAYLOAD (200) for the deepest SDK
-        // Reference WinMD payload; that is the bound that matters here.
-        assert!(
-            staging.to_string_lossy().len() + 1 + MSI_MAX_DEEP_PAYLOAD > 260,
-            "staging path must reproduce the observed MAX_PATH overflow"
-        );
-        assert!(
-            needs_short_msi_root(staging),
-            "a staging path that overflows must request a short root"
-        );
-        let short_root = Path::new(r"D:\mk181b01d");
-        assert!(
-            short_root.to_string_lossy().len() + MSI_MAX_DEEP_PAYLOAD < MAX_PATH,
-            "short root must leave headroom for the deepest known payload"
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn test_move_tree_relocates_nested_files_and_dirs() {
-        let from = tempfile::tempdir().unwrap();
-        let to = tempfile::tempdir().unwrap();
-        let nested = from.path().join("a").join("b");
-        std::fs::create_dir_all(&nested).unwrap();
-        std::fs::write(nested.join("leaf.txt"), b"payload").unwrap();
-        std::fs::write(from.path().join("top.txt"), b"top").unwrap();
-
-        move_tree(from.path(), to.path()).unwrap();
-
-        assert_eq!(
-            std::fs::read(to.path().join("a").join("b").join("leaf.txt")).unwrap(),
-            b"payload"
-        );
-        assert_eq!(std::fs::read(to.path().join("top.txt")).unwrap(), b"top");
     }
 
     #[cfg(windows)]
@@ -791,6 +704,24 @@ mod tests {
         );
         assert_eq!(prefer_shorter_path(original, Some(longer)), original);
         assert_eq!(prefer_shorter_path(original, None), original);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_msiexec_args_are_administrative_with_verbose_log() {
+        let msi = Path::new("C:/downloads/sdk/fixture.msi");
+        let target = Path::new("C:/msvc-kit/target");
+        let log = Path::new("C:/downloads/sdk/msvc-kit-fixture.msi.log");
+        let args = msiexec_args(msi, target, log);
+        assert_eq!(args.len(), 6);
+        assert_eq!(args[0], "/a");
+        assert_eq!(args[2], "/qn");
+        assert_eq!(args[3], format!("TARGETDIR={}", msiexec_path_arg(target)));
+        assert!(!args[3].contains("TARGETDIR=TARGETDIR="));
+        assert_eq!(args[4], "/L*V");
+        assert_eq!(args[5], msiexec_path_arg(log));
+        assert!(!args.iter().any(|a| a == "/i"));
+        assert!(!args.iter().any(|a| a.contains("runas")));
     }
 
     #[cfg(windows)]
@@ -840,6 +771,45 @@ mod tests {
             arg.ends_with(r"Installers\Windows SDK Headers-x86.msi"),
             "backslash layout must be preserved: {arg}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_format_msiexec_failure_includes_guidance() {
+        use std::process::Command;
+
+        let status_1603 = Command::new("cmd")
+            .args(["/C", "exit", "1603"])
+            .status()
+            .unwrap();
+        let message_1603 = format_msiexec_failure(
+            status_1603,
+            "WinRT Intellisense UAP - en-us-x86_en-us.msi",
+            Path::new(
+                "C:/msvc-kit/downloads/sdk/Installers/WinRT Intellisense UAP - en-us-x86_en-us.msi",
+            ),
+            Path::new("C:/msvc-kit"),
+            Path::new("C:/msvc-kit/msvc-kit-winrt.log"),
+        );
+        assert!(message_1603.contains("1603"));
+        assert!(message_1603.contains("shorter --target-dir"));
+        assert!(message_1603.contains("Source MSI:"));
+        assert!(message_1603.contains("Target directory:"));
+
+        let status_1619 = Command::new("cmd")
+            .args(["/C", "exit", "1619"])
+            .status()
+            .unwrap();
+        let message_1619 = format_msiexec_failure(
+            status_1619,
+            "Application Verifier arm64 External Package (DesktopEditions)-arm64_en-us.msi",
+            Path::new("C:/msvc-kit/downloads/sdk/Installers/Application Verifier arm64 External Package (DesktopEditions)-arm64_en-us.msi"),
+            Path::new("C:/msvc-kit"),
+            Path::new("C:/msvc-kit/msvc-kit-appver.log"),
+        );
+        assert!(message_1619.contains("1619"));
+        assert!(message_1619.contains("downloads/sdk cache"));
+        assert!(message_1619.contains("adjacent CAB source files"));
     }
 
     #[test]

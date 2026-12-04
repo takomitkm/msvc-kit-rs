@@ -185,7 +185,8 @@ impl LockProvenance {
 }
 
 /// One detected difference between the installed manifest and the tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
 pub enum InstalledDiff {
     /// File exists on disk with different bytes.
     Modified { path: String },
@@ -209,15 +210,37 @@ pub async fn verify_installed_tree(
 
     for entry in &manifest.files {
         manifest_paths.insert(entry.path.clone());
-        // Manifest paths are stored with '/'; join them with the platform's
-        // own separator. Hard-coding '\\' makes every lookup miss on
-        // non-Windows hosts (the whole path becomes one filename on Linux).
-        let absolute = root.join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        if !absolute.is_file() {
-            diffs.push(InstalledDiff::Missing {
+        // Reject manifest paths that are absolute or traverse out of the root
+        // before touching the filesystem; a tampered manifest must not let
+        // verification read files outside the install tree.
+        let normalized = entry.path.replace('/', std::path::MAIN_SEPARATOR_STR);
+        let relative = Path::new(&normalized);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            diffs.push(InstalledDiff::Modified {
                 path: entry.path.clone(),
             });
             continue;
+        }
+        let absolute = root.join(relative);
+        // Never follow a symlink/junction when re-hashing a manifest file.
+        match std::fs::symlink_metadata(&absolute) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                diffs.push(InstalledDiff::Modified {
+                    path: entry.path.clone(),
+                });
+                continue;
+            }
+            Ok(meta) if meta.is_file() => {}
+            _ => {
+                diffs.push(InstalledDiff::Missing {
+                    path: entry.path.clone(),
+                });
+                continue;
+            }
         }
         let actual = crate::downloader::hash::compute_file_hash(&absolute).await?;
         if !actual.eq_ignore_ascii_case(&entry.sha256) {
@@ -227,10 +250,27 @@ pub async fn verify_installed_tree(
         }
     }
 
-    // Extra files: anything on disk (not under msvc-kit control dirs) that no
-    // manifest entry owns.
+    // Extra files: only inside the directories this manifest's files live in.
+    // A sibling version/component directory is another selection's tree, not
+    // an unexpected file, so it is never reported. Control dirs are excluded
+    // by their first component.
+    let mut manifest_dirs: BTreeSet<String> = BTreeSet::new();
+    for path in &manifest_paths {
+        let mut parts: Vec<&str> = path.split('/').collect();
+        parts.pop();
+        for end in 1..=parts.len() {
+            manifest_dirs.insert(parts[..end].join("/").to_lowercase());
+        }
+    }
     let skip_prefixes = [".msvc-kit", ".msvc-kit-extracted", "downloads"];
-    walk_extra(root, root, &skip_prefixes, &manifest_paths, &mut diffs)?;
+    walk_extra(
+        root,
+        root,
+        &skip_prefixes,
+        &manifest_paths,
+        &manifest_dirs,
+        &mut diffs,
+    )?;
     Ok(diffs)
 }
 
@@ -239,6 +279,7 @@ fn walk_extra(
     dir: &Path,
     skip_prefixes: &[&str],
     manifest_paths: &BTreeSet<String>,
+    manifest_dirs: &BTreeSet<String>,
     diffs: &mut Vec<InstalledDiff>,
 ) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
@@ -248,15 +289,38 @@ fn walk_extra(
             Ok(relative) => relative,
             Err(_) => continue,
         };
+        // Skip control directories by their first path component only, so a
+        // real file like `downloads-old/` is not silently ignored while a
+        // nested `.msvc-kit` control tree stays excluded.
+        if let Some(first) = relative.components().next() {
+            let first = first.as_os_str().to_string_lossy().to_lowercase();
+            if skip_prefixes.contains(&first.as_str()) {
+                continue;
+            }
+        }
         let rel_text = relative.to_string_lossy().replace('\\', "/");
-        if skip_prefixes
-            .iter()
-            .any(|prefix| rel_text.to_lowercase().starts_with(prefix))
-        {
+        // Never follow a symlink/junction: it could point outside the root.
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            if !manifest_paths.contains(&rel_text) {
+                diffs.push(InstalledDiff::Extra { path: rel_text });
+            }
             continue;
         }
-        if path.is_dir() {
-            walk_extra(root, &path, skip_prefixes, manifest_paths, diffs)?;
+        if meta.is_dir() {
+            // Descend only into directories an installed file lives under
+            // (or that are an ancestor of one). Sibling version/component
+            // trees belong to other selections and are out of scope.
+            if manifest_dirs.contains(&rel_text.to_lowercase()) {
+                walk_extra(
+                    root,
+                    &path,
+                    skip_prefixes,
+                    manifest_paths,
+                    manifest_dirs,
+                    diffs,
+                )?;
+            }
         } else if !manifest_paths.contains(&rel_text) {
             diffs.push(InstalledDiff::Extra { path: rel_text });
         }
@@ -434,6 +498,8 @@ mod tests {
                 owners: vec!["pkg".to_string()],
                 kind: "file".to_string(),
             }],
+            selection: None,
+            payloads: Vec::new(),
         };
 
         // Pristine: no diffs.
@@ -487,6 +553,8 @@ mod tests {
                 owners: vec![],
                 kind: "file".to_string(),
             }],
+            selection: None,
+            payloads: Vec::new(),
         };
         std::fs::write(
             dir.join("tx-2.json"),
@@ -497,6 +565,80 @@ mod tests {
         let diffs = detect_installed_mutation(root.path(), None).await.unwrap();
         assert!(
             matches!(diffs.first(), Some(InstalledDiff::Missing { path }) if path == "missing.txt")
+        );
+    }
+
+    #[tokio::test]
+    async fn manifest_path_traversal_is_rejected_not_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), b"outside").unwrap();
+        // A tampered manifest points outside the root via `..`.
+        let manifest = InstalledManifest {
+            schema: "msvc-kit.installed-manifest.v1".to_string(),
+            install_id: "tx-evil".to_string(),
+            files: vec![InstalledFileEntry {
+                path: "../secret.txt".to_string(),
+                size: 7,
+                sha256: "00".repeat(32),
+                owners: vec![],
+                kind: "file".to_string(),
+            }],
+            selection: None,
+            payloads: Vec::new(),
+        };
+        let diffs = verify_installed_tree(root.path(), &manifest).await.unwrap();
+        // Reported as a diff, never read as a valid file.
+        assert!(
+            diffs.contains(&InstalledDiff::Modified {
+                path: "../secret.txt".to_string()
+            }),
+            "{diffs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_dirs_skipped_by_first_component_only() {
+        let root = tempfile::tempdir().unwrap();
+        // `downloads-old` must NOT be skipped (its first component differs),
+        // while a nested `.msvc-kit` tree stays excluded.
+        // An installed file under `downloads-old` puts that directory in
+        // scope: its unrecorded sibling is Extra, while `.msvc-kit` stays
+        // excluded by its first path component.
+        std::fs::create_dir_all(root.path().join("downloads-old")).unwrap();
+        std::fs::write(root.path().join("downloads-old").join("x.bin"), b"x").unwrap();
+        std::fs::write(root.path().join("downloads-old").join("user.txt"), b"mine").unwrap();
+        std::fs::create_dir_all(root.path().join(".msvc-kit").join("sub")).unwrap();
+        std::fs::write(
+            root.path().join(".msvc-kit").join("sub").join("y.json"),
+            b"{}",
+        )
+        .unwrap();
+        let manifest = InstalledManifest {
+            schema: "msvc-kit.installed-manifest.v1".to_string(),
+            install_id: "tx-3".to_string(),
+            files: vec![InstalledFileEntry {
+                path: "downloads-old/x.bin".to_string(),
+                size: 1,
+                sha256: "00".repeat(32),
+                owners: vec!["tx-3".to_string()],
+                kind: "file".to_string(),
+            }],
+            selection: None,
+            payloads: Vec::new(),
+        };
+        let diffs = verify_installed_tree(root.path(), &manifest).await.unwrap();
+        assert!(
+            diffs.iter().any(
+                |d| matches!(d, InstalledDiff::Extra { path } if path.starts_with("downloads-old"))
+            ),
+            "{diffs:?}"
+        );
+        assert!(
+            !diffs.iter().any(
+                |d| matches!(d, InstalledDiff::Extra { path } if path.starts_with(".msvc-kit"))
+            ),
+            "{diffs:?}"
         );
     }
 }

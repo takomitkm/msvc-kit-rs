@@ -41,9 +41,57 @@ async fn source_entry(file: &Path) -> Result<crate::downloader::IndexEntry> {
     )))
 }
 
+/// Process-wide, reentrant installation-root locks keyed by canonical path.
+static ROOT_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (usize, std::fs::File)>>,
+> = std::sync::OnceLock::new();
+
+fn root_locks(
+) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, (usize, std::fs::File)>> {
+    ROOT_LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// Hold while downloading, extracting and recording one installation transaction.
-pub fn lock_installation(root: &Path) -> Result<std::fs::File> {
-    crate::storage::lock_file(&root.join(".msvc-kit").join("installation.lock"))
+///
+/// Reentrant within a process: nested acquisitions for the same root (for
+/// example `recover_pending` called while a `Transaction` is alive) share one
+/// OS lock instead of deadlocking. Cross-process exclusion still holds because
+/// only the first acquisition locks the file.
+pub fn lock_installation(root: &Path) -> Result<RootLock> {
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut guard = root_locks()
+        .lock()
+        .map_err(|_| MsvcKitError::Other("installation lock mutex poisoned".to_string()))?;
+    match guard.get_mut(&key) {
+        Some((count, _file)) => *count += 1,
+        None => {
+            let file =
+                crate::storage::lock_file(&root.join(".msvc-kit").join("installation.lock"))?;
+            guard.insert(key.clone(), (1, file));
+        }
+    }
+    Ok(RootLock { key })
+}
+
+/// A reentrant guard for one installation root. Dropping the last guard for a
+/// root releases the OS lock.
+#[derive(Debug)]
+pub struct RootLock {
+    key: PathBuf,
+}
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = root_locks().lock() {
+            if let Some((count, _file)) = guard.get_mut(&self.key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    // Dropping the File releases the OS lock.
+                    guard.remove(&self.key);
+                }
+            }
+        }
+    }
 }
 
 /// A source archive verified during acquisition. Paths on the acquiring machine are omitted.
