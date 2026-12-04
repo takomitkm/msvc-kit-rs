@@ -423,11 +423,34 @@ pub async fn extract_and_finalize_msvc_with_digests(
     tracing::info!("Extracting MSVC packages to {:?}", target_dir);
 
     transaction::recover_pending(target_dir).await?;
+    let arch = info.arch;
     let mut tx =
         transaction::Transaction::begin(target_dir, "download", transaction::FaultHook::none())?;
-    let staged = tx
+    let mut staged = tx
         .stage_package("msvc", &info.downloaded_files, digests, |_| true)
         .await?;
+    {
+        // §3 R: prune on the staged tree only, with the *selected* full
+        // version, explicit host and target. `full` is the default and never
+        // prunes; a caller with evidence may opt into another profile.
+        let context = crate::installer::pruning::PruningContext {
+            msvc_version: staged_msvc_version(&staged),
+            sdk_version: None,
+            host: Some(arch.msvc_host_dir().to_string()),
+            target: Some(arch.to_string()),
+            selected_arches: selected_arch_set(arch),
+        };
+        let removed = tx
+            .prune_staged(
+                &mut staged,
+                crate::installer::pruning::PruningProfile::Full,
+                &context,
+            )
+            .await?;
+        if !removed.is_empty() {
+            tracing::info!("Pruned {} staged file(s) before commit", removed.len());
+        }
+    }
     let merged = tx.merge(std::slice::from_ref(&staged))?;
     if let Err(error) = tx.commit(&merged).await {
         if transaction::journal_has_committed(tx.journal_path()) {
@@ -454,6 +477,43 @@ pub async fn extract_and_finalize_msvc_with_digests(
     Ok(())
 }
 
+/// Derive the full MSVC toolset version from the staged file list, e.g.
+/// `VC/Tools/MSVC/14.44.34823/bin/...` -> `14.44.34823`. Pruning runs before
+/// the commit, so the target root does not have the tree yet.
+fn staged_msvc_version(staged: &transaction::StagedPackage) -> Option<String> {
+    for file in &staged.files {
+        let rel = file.relative.to_string_lossy().replace('\\', "/");
+        let lower = rel.to_ascii_lowercase();
+        let prefix = "vc/tools/msvc/";
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if let Some(version) = rest.split('/').next() {
+                if !version.is_empty() {
+                    // Return the original-case component from the real path.
+                    return Some(rest_original_component(&rel, prefix.len()));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Take the first path component after `skip` from the original-case path.
+fn rest_original_component(rel: &str, skip: usize) -> String {
+    rel.get(skip..)
+        .unwrap_or(rel)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The raw arch forms this install selected (for `selected_arches`).
+fn selected_arch_set(arch: crate::version::Architecture) -> std::collections::BTreeSet<String> {
+    let mut set = std::collections::BTreeSet::new();
+    set.insert(arch.to_string());
+    set
+}
+
 /// SDK counterpart of [`extract_and_finalize_msvc_with_digests`].
 #[doc(hidden)]
 pub async fn extract_and_finalize_sdk_with_digests(
@@ -464,10 +524,11 @@ pub async fn extract_and_finalize_sdk_with_digests(
     tracing::info!("Extracting Windows SDK packages to {:?}", target_dir);
 
     transaction::recover_pending(target_dir).await?;
+    let arch = info.arch;
     let mut tx =
         transaction::Transaction::begin(target_dir, "download", transaction::FaultHook::none())?;
     let sdk_files = sdk_payloads_to_extract(&info.downloaded_files);
-    let staged = tx
+    let mut staged = tx
         .stage_package("sdk", &sdk_files, digests, |payload| {
             matches!(
                 classify_sdk_payload_for_extraction(payload),
@@ -475,6 +536,27 @@ pub async fn extract_and_finalize_sdk_with_digests(
             )
         })
         .await?;
+    {
+        // §3 R: prune on the staged tree only, with the selected full version
+        // and explicit host/target injected from the production context.
+        let context = crate::installer::pruning::PruningContext {
+            msvc_version: None,
+            sdk_version: Some(info.version.clone()),
+            host: Some(arch.msvc_host_dir().to_string()),
+            target: Some(arch.to_string()),
+            selected_arches: selected_arch_set(arch),
+        };
+        let removed = tx
+            .prune_staged(
+                &mut staged,
+                crate::installer::pruning::PruningProfile::Full,
+                &context,
+            )
+            .await?;
+        if !removed.is_empty() {
+            tracing::info!("Pruned {} staged SDK file(s) before commit", removed.len());
+        }
+    }
     let merged = tx.merge(std::slice::from_ref(&staged))?;
     if let Err(error) = tx.commit(&merged).await {
         if transaction::journal_has_committed(tx.journal_path()) {

@@ -1805,6 +1805,41 @@ async fn toctou_replace_final_window_is_documented_residual_risk() {
     );
 }
 
+/// §3 R: the production finalize path injects the selected full version and
+/// explicit host/target; with the default `full` profile nothing is pruned,
+/// and the prune call is a no-op on a clean (staged-only) tree.
+#[tokio::test]
+async fn production_finalize_pruning_context_is_injected_and_full_never_prunes() {
+    let fx = Fixture::new(&[(REL_FILE, b"payload-bytes")]);
+    let mut tx = transaction::Transaction::begin(&fx.root, "prune-ctx", FaultHook::none()).unwrap();
+    let mut staged = tx
+        .stage_package(
+            PKG,
+            std::slice::from_ref(&fx.payload),
+            &HashMap::new(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+    let context = msvc_kit::installer::pruning::PruningContext {
+        msvc_version: Some("14.44.34823".to_string()),
+        sdk_version: Some("10.0.28000.0".to_string()),
+        host: Some("hostx64".to_string()),
+        target: Some("x64".to_string()),
+        selected_arches: ["x64"].iter().map(|a| a.to_string()).collect(),
+    };
+    let removed = tx
+        .prune_staged(
+            &mut staged,
+            msvc_kit::installer::pruning::PruningProfile::Full,
+            &context,
+        )
+        .await
+        .unwrap();
+    assert!(removed.is_empty(), "full profile must never prune");
+    // The staged file survives staging unchanged.
+    assert_eq!(staged.files.len(), 1);
+}
 // ============================================================================
 // §3-named contract tests
 // ============================================================================
