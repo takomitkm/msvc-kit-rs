@@ -1978,7 +1978,8 @@ async fn run() -> anyhow::Result<()> {
                     sdk_ver.replace('.', "_"),
                     arch
                 );
-                let _zip_path = output.parent().unwrap_or(&output).join(&zip_name);
+                #[cfg_attr(not(windows), allow(unused_variables))]
+                let zip_path = output.parent().unwrap_or(&output).join(&zip_name);
 
                 #[cfg(windows)]
                 {
