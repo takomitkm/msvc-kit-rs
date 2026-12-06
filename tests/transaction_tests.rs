@@ -481,6 +481,17 @@ async fn needs_recovery_blocks_new_transactions_until_resolved() {
 
     let error = transaction::Transaction::begin(&fx.root, "plan", FaultHook::none()).unwrap_err();
     assert!(error.to_string().contains("needs_recovery"), "{error}");
+    // Regression: the hint must not tell users to run a CLI command that
+    // does not exist (`msvc-kit recover`); recovery is automatic on the
+    // next install (transactions.rs Begin error message).
+    assert!(
+        !error.to_string().contains("msvc-kit recover"),
+        "error hint still references the removed recover command: {error}"
+    );
+    assert!(
+        error.to_string().contains("re-running install") || error.to_string().contains("auto-recovers"),
+        "error hint must explain that install auto-recovers: {error}"
+    );
 
     let report = transaction::recover_pending(&fx.root).await.unwrap();
     assert_eq!(report.needs_recovery, vec!["stuck-tx".to_string()]);
