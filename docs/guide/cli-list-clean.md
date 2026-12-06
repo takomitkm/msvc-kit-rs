@@ -112,6 +112,14 @@ out of scope. `repair` re-extracts recorded payloads from the local
 files it replaces. It fails closed if a recorded payload is missing or no
 longer matches its digest.
 
+### Planning, Applying, and the Blob Cache
+
+The transactional install surface is documented in
+[Plan, Apply & Cache](./cli-plan-apply-cache.md): `plan` produces a reusable
+install document, `apply` verifies and executes it, `cache import|verify|gc`
+manages the SHA-256 blob store, and interrupted installs recover automatically
+on the next install invocation.
+
 ### Dry Run
 
 There is no dry-run flag for clean; use `verify` to inspect drift first:
