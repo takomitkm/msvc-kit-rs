@@ -323,9 +323,9 @@ enum CacheAction {
     },
     /// Garbage-collect unreferenced blobs
     Gc {
-        /// Report what would be removed without deleting anything
+        /// Actually delete unreferenced blobs (default: dry-run report only)
         #[arg(long)]
-        dry_run: bool,
+        apply: bool,
     },
 }
 
@@ -1319,11 +1319,11 @@ async fn run() -> anyhow::Result<()> {
                 }
                 println!("{}/{} blobs intact", intact, digests.len());
             }
-            CacheAction::Gc { dry_run } => {
+            CacheAction::Gc { apply } => {
                 let store = msvc_kit::BlobStore::open(&blob_store_root(&config))?;
-                let report = store.gc(dry_run).await?;
-                if dry_run {
-                    println!("dry run - nothing deleted");
+                let report = store.gc(!apply).await?;
+                if !apply {
+                    println!("dry run - nothing deleted (pass --apply to delete)");
                 }
                 for (digest, size) in &report.swept {
                     println!("swept {digest} ({size} bytes)");

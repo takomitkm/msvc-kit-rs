@@ -633,10 +633,8 @@ impl Transaction {
             super::path_safety::check_no_reparse_within(root, &marker)?;
             if real_dir_or_file(&marker)?.is_some() {
                 return Err(MsvcKitError::Other(format!(
-                    "Transaction {} is in needs_recovery; run `msvc-kit recover --dir {}` \
-                     before installing",
-                    entry.file_name().to_string_lossy(),
-                    root.display()
+                    "Transaction {} is in needs_recovery; re-running install                      auto-recovers it",
+                    entry.file_name().to_string_lossy()
                 )));
             }
         }
