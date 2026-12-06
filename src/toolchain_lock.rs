@@ -58,7 +58,20 @@ fn root_locks(
 /// OS lock instead of deadlocking. Cross-process exclusion still holds because
 /// only the first acquisition locks the file.
 pub fn lock_installation(root: &Path) -> Result<RootLock> {
-    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    // The key must be identical before and after the lock file's parent
+    // directory appears. `canonicalize()` changes its output at that moment
+    // (on Windows it also switches to the extended `\?\` prefix), which
+    // would key a second entry, reopen the same lock file, and deadlock on
+    // `File::lock`. Use a lexical absolute path instead: same input, same key.
+    let key = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+    #[cfg(windows)]
+    let key = {
+        let text = key.as_os_str().to_string_lossy();
+        match text.strip_prefix("\\\\?\\") {
+            Some(rest) => std::path::PathBuf::from(rest),
+            None => key,
+        }
+    };
     let mut guard = root_locks()
         .lock()
         .map_err(|_| MsvcKitError::Other("installation lock mutex poisoned".to_string()))?;

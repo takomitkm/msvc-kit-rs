@@ -17,28 +17,22 @@
 //!   persists a `needs_recovery` state that refuses new transactions until
 //!   `recover_pending` resolves it (idempotently).
 //!
-//! # Residual TOCTOU risk (documented, not eliminated)
+//! # TOCTOU hardening at the commit boundary
 //!
 //! Every mutation re-validates the target path immediately before the write
-//! (`current_hash` → `prepare_target` → `check_no_reparse_within`), which
-//! catches a path swap that happens between the pre-pass and that final
-//! validation. It does **not** close the last check-to-use window: a
-//! directory in the target chain can still be replaced with a reparse point
-//! (junction/symlink) after the final validation returns and before
-//! `std::fs::copy`/`std::fs::rename` executes. All of these operations are
-//! path-based; `std::fs` offers no handle-relative (`openat`-style,
-//! `FILE_FLAG_OPEN_REPARSE_POINT` + `NtCreateFile` with a root directory
-//! handle) primitive that would bind validation and mutation to the same
-//! directory object. Closing that window therefore requires a platform
-//! specific handle-based rewrite and is out of scope here.
+//! (`current_hash` → `prepare_target` → `check_no_reparse_within`). On
+//! Windows, commit opens and holds the verified parent directory handles
+//! without `FILE_SHARE_DELETE`, so those directories cannot be renamed or
+//! replaced while the atomic final-component create/rename runs; a junction
+//! planted after validation cannot redirect the mutation outside the root.
+//! The replace path also binds the source file to a verified handle. The
+//! deterministic `toctou_*_after_final_check_*` tests inject the swap at
+//! [`FaultPoint::AfterInstallCheck`] / [`FaultPoint::AfterBackupCheck`] and
+//! assert that outside files keep their bytes.
 //!
-//! The window is pinned by deterministic tests
-//! (`toctou_*_final_window_is_documented_residual_risk` in
-//! `tests/transaction_tests.rs`), which inject the swap **after** the final
-//! validation via [`FaultPoint::AfterInstallCheck`] /
-//! [`FaultPoint::AfterBackupCheck`] and assert the write follows the swapped
-//! path. Do not describe the repeated checks as "closing" TOCTOU: they
-//! narrow the window, they do not eliminate it.
+//! On non-Windows platforms the same helpers re-run the path guard before the
+//! write; the check-to-use race is narrower but not eliminated there because
+//! the platform abstraction used here is path-based outside Windows.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
@@ -91,10 +85,10 @@ pub enum FaultPoint {
     /// check-to-use window: a path swap injected here is *not* re-validated
     /// and the copy follows it (see the module docs).
     AfterInstallCheck,
-    /// Fires after the final pre-rename validation (including the backup-path
-    /// reparse guard) and immediately before `std::fs::rename` in the
-    /// replace path. Same residual check-to-use window as
-    /// [`FaultPoint::AfterInstallCheck`].
+    /// Fires after the final pre-rename path validation (including the
+    /// backup-path reparse guard) and immediately before the handle-bound
+    /// rename in the replace path. A swap injected here must be defeated by
+    /// the pinned source-directory handle.
     AfterBackupCheck,
     BeforeOwnershipWrite,
     BeforeInstalledManifestWrite,
@@ -1254,8 +1248,10 @@ impl Transaction {
                     self.current_hash(&target, None).await?;
                     // Residual check-to-use window: nothing re-validates the
                     // path between this point and the copy (module docs).
+                    let parent = super::pinned_io::parent(&target)?;
+                    let pinned = super::pinned_io::PinnedDir::open(&self.root, &parent)?;
                     self.faults.hit(FaultPoint::AfterInstallCheck)?;
-                    std::fs::copy(&file.staging_path, &target)?;
+                    super::pinned_io::copy_pinned(&file.staging_path, &target, &pinned)?;
                     let installed = compute_file_hash(&target).await?;
                     if !installed.eq_ignore_ascii_case(&file.sha256) {
                         return Err(MsvcKitError::HashMismatch {
@@ -1326,11 +1322,15 @@ impl Transaction {
                         )?;
                     }
                     super::path_safety::check_no_reparse_within(&self.root, &target)?;
-                    // Residual check-to-use window: nothing re-validates the
-                    // target chain between this point and the rename
-                    // (module docs).
+                    // Pin the validated source directory before the fault
+                    // hook: a swap injected at AfterBackupCheck can no
+                    // longer redirect the handle-bound rename.
+                    let _pinned_target_dir =
+                        super::pinned_io::PinnedDir::open(&self.root, &target)?;
+                    let pinned_source = super::pinned_io::open_rename_file(&self.root, &target)?;
                     self.faults.hit(FaultPoint::AfterBackupCheck)?;
-                    std::fs::rename(&target, backup_path)?;
+                    let pinned_backup = super::pinned_io::PinnedDir::open(&self.root, backup_path)?;
+                    super::pinned_io::rename_pinned(&pinned_source, backup_path, &pinned_backup)?;
                     self.faults.hit(FaultPoint::AfterBackup)?;
                     self.append_event_with_backup(
                         JournalEventKind::BackupDone,
@@ -1348,8 +1348,10 @@ impl Transaction {
                     // a clean directory chain before installing new bytes.
                     self.current_hash(&target, None).await?;
                     // Residual check-to-use window (module docs).
+                    let parent = super::pinned_io::parent(&target)?;
+                    let pinned = super::pinned_io::PinnedDir::open(&self.root, &parent)?;
                     self.faults.hit(FaultPoint::AfterInstallCheck)?;
-                    std::fs::copy(&file.staging_path, &target)?;
+                    super::pinned_io::copy_pinned(&file.staging_path, &target, &pinned)?;
                     let installed = compute_file_hash(&target).await?;
                     if !installed.eq_ignore_ascii_case(&file.sha256) {
                         return Err(MsvcKitError::HashMismatch {

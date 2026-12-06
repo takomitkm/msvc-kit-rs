@@ -1,6 +1,5 @@
 //! msvc-kit CLI - Portable MSVC Build Tools installer and manager
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 
@@ -51,6 +50,12 @@ fn resolve_vs_channel(
 
 /// Validate a channel selector early so typos fail before any network call
 fn validate_vs_channel(selector: &str) -> anyhow::Result<String> {
+    // A plan records an explicit channel manifest URL verbatim. Preserve it
+    // instead of reducing it to the synthetic major (0) of a custom channel.
+    let raw = selector.trim();
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        return Ok(raw.to_string());
+    }
     parse_channel_selector(selector)
         .map_err(|e| anyhow::anyhow!(e))?
         .map(|spec| spec.major.to_string())
@@ -1215,7 +1220,8 @@ async fn run() -> anyhow::Result<()> {
 
             if plan.request.include_msvc {
                 println!("Applying plan: downloading MSVC payloads...");
-                let mut msvc_info = download_msvc(&options).await?;
+                let (mut msvc_info, msvc_digests) =
+                    msvc_kit::downloader::download_msvc_with_digests(&options).await?;
                 msvc_kit::verify_downloaded_against_plan(
                     "msvc",
                     &msvc_info.downloaded_files,
@@ -1225,7 +1231,7 @@ async fn run() -> anyhow::Result<()> {
                 println!("Extracting MSVC packages...");
                 msvc_kit::installer::extract_and_finalize_msvc_with_digests_and_profile(
                     &mut msvc_info,
-                    &HashMap::new(),
+                    &msvc_digests,
                     prune,
                 )
                 .await?;
@@ -1256,13 +1262,14 @@ async fn run() -> anyhow::Result<()> {
 
             if plan.request.include_sdk {
                 println!("Applying plan: downloading Windows SDK payloads...");
-                let sdk_info = download_sdk(&options).await?;
+                let (sdk_info, sdk_digests) =
+                    msvc_kit::downloader::download_sdk_with_digests(&options).await?;
                 msvc_kit::verify_downloaded_against_plan("sdk", &sdk_info.downloaded_files, &plan)
                     .await?;
                 println!("Extracting Windows SDK packages...");
                 msvc_kit::installer::extract_and_finalize_sdk_with_digests_and_profile(
                     &sdk_info,
-                    &HashMap::new(),
+                    &sdk_digests,
                     prune,
                 )
                 .await?;

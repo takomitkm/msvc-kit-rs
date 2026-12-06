@@ -4,10 +4,13 @@ pub mod cas;
 mod contracts;
 pub mod detection;
 mod extractor;
+#[cfg(windows)]
+mod handle_ops;
 pub mod lock_v2;
 pub mod maintenance;
 pub mod msi;
 mod path_safety;
+mod pinned_io;
 pub mod plan;
 pub mod provider;
 pub mod pruning;

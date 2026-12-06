@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{MsvcKitError, Result};
 use crate::installer::contracts::InstalledManifest;
 use crate::installer::lock_v2::{self, InstalledDiff};
+use crate::installer::path_safety::check_no_reparse_within;
 use crate::installer::transaction;
 
 /// Which installed selections a clean/uninstall applies to.
@@ -93,11 +94,23 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
         Err(error) => return Err(error.into()),
     }
 
+    if let Err(error) = check_no_reparse_within(root, &manifests_dir) {
+        report.errors.push(format!(
+            "refusing to read installed manifests through a reparse point: {error}"
+        ));
+        return Ok(report);
+    }
+
     let mut empty_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     for (manifest_path, manifest) in manifests {
         if !selection_included(&manifest, selection) {
             continue;
         }
+        // A manifest is retired only when every recorded path was handled
+        // safely. An unsafe path, a hash-read error or a failed deletion must
+        // leave the manifest (and ownership entries) in place so verify/repair
+        // can still see what remained.
+        let mut keep_manifest = false;
         for file in &manifest.files {
             let relative = match safe_relative(&file.path) {
                 Some(relative) => relative,
@@ -105,27 +118,76 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
                     report
                         .errors
                         .push(format!("refusing unsafe manifest path {:?}", file.path));
+                    keep_manifest = true;
                     continue;
                 }
             };
             let absolute = root.join(&relative);
+            // Validate every ancestor, not just the final file: a junction in
+            // an intermediate directory would otherwise make the hash read
+            // and the deletion operate on an outside file.
+            if let Err(error) = check_no_reparse_within(root, &absolute) {
+                report.errors.push(format!(
+                    "refusing unsafe manifest path {:?}: {error}",
+                    file.path
+                ));
+                keep_manifest = true;
+                continue;
+            }
             let meta = match std::fs::symlink_metadata(&absolute) {
                 Ok(meta) => meta,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     report.already_missing += 1;
                     continue;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    report
+                        .errors
+                        .push(format!("failed to inspect {}: {error}", file.path));
+                    keep_manifest = true;
+                    continue;
+                }
             };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                report.kept_modified.push(file.path.clone());
+            if meta.file_type().is_symlink() {
+                report.errors.push(format!(
+                    "refusing to delete symlink or junction at {:?}; keeping it and the manifest",
+                    file.path
+                ));
+                keep_manifest = true;
                 continue;
             }
-            let actual = crate::downloader::hash::compute_file_hash(&absolute).await?;
+            if !meta.is_file() {
+                report.errors.push(format!(
+                    "refusing to delete non-file at {:?}; keeping it and the manifest",
+                    file.path
+                ));
+                keep_manifest = true;
+                continue;
+            }
+            let actual = match crate::downloader::hash::compute_file_hash(&absolute).await {
+                Ok(hash) => hash,
+                Err(error) => {
+                    report
+                        .errors
+                        .push(format!("failed to hash {}: {error}", file.path));
+                    keep_manifest = true;
+                    continue;
+                }
+            };
             if !actual.eq_ignore_ascii_case(&file.sha256) {
                 // The user (or anything else) changed the bytes: this file is
                 // no longer ours to delete.
                 report.kept_modified.push(file.path.clone());
+                continue;
+            }
+            // Re-check immediately before the deletion as well, so a path
+            // swap between the hash read and the removal is refused.
+            if let Err(error) = check_no_reparse_within(root, &absolute) {
+                report.errors.push(format!(
+                    "refusing unsafe manifest path {:?}: {error}",
+                    file.path
+                ));
+                keep_manifest = true;
                 continue;
             }
             match std::fs::remove_file(&absolute) {
@@ -135,10 +197,26 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
                         empty_dirs.insert(parent.to_path_buf());
                     }
                 }
-                Err(error) => report
-                    .errors
-                    .push(format!("failed to remove {}: {error}", file.path)),
+                Err(error) => {
+                    report
+                        .errors
+                        .push(format!("failed to remove {}: {error}", file.path));
+                    keep_manifest = true;
+                }
             }
+        }
+        if keep_manifest {
+            report.errors.push(format!(
+                "kept manifest {} because not every recorded path could be handled safely",
+                manifest_path.display()
+            ));
+            continue;
+        }
+        if let Err(error) = check_no_reparse_within(root, &manifest_path) {
+            report.errors.push(format!(
+                "refusing to retire manifest through a reparse point: {error}"
+            ));
+            continue;
         }
         // Retire this manifest and drop the selection's ownership entries.
         match std::fs::remove_file(&manifest_path) {
@@ -150,11 +228,19 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
                     .to_string(),
             ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => report
-                .errors
-                .push(format!("failed to remove manifest: {error}")),
+            Err(error) => {
+                report
+                    .errors
+                    .push(format!("failed to remove manifest: {error}"));
+                continue;
+            }
         }
-        transaction::drop_owner_entries(root, &manifest.install_id)?;
+        if let Err(error) = transaction::drop_owner_entries(root, &manifest.install_id) {
+            report.errors.push(format!(
+                "failed to drop ownership entries for {}: {error}",
+                manifest.install_id
+            ));
+        }
     }
 
     // Remove now-empty directories, deepest first; stop at the root itself.
@@ -163,6 +249,12 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
     for dir in dirs {
         let mut current = dir;
         while current.starts_with(root) && current != root {
+            if let Err(error) = check_no_reparse_within(root, &current) {
+                report.errors.push(format!(
+                    "refusing to remove directory through a reparse point: {error}"
+                ));
+                break;
+            }
             match std::fs::remove_dir(&current) {
                 Ok(()) => {}
                 Err(_) => break,

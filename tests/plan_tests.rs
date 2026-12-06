@@ -807,3 +807,225 @@ async fn check_only_revalidates_without_creating_root_or_downloading_payloads() 
         "check-only must not create a payload cache under the root"
     );
 }
+
+// ============================================================================
+// CLI apply end-to-end: digest-returning downloads must feed the transaction.
+// ============================================================================
+
+const SDK_PAYLOAD_NAME: &str = "sdk-payload.msi";
+
+fn sdk_manifest_body(payload_url: &str, payload_sha: &str, payload_size: u64) -> String {
+    serde_json::json!({
+        "manifestVersion": "1.0",
+        "packages": [
+            {
+                "id": "Win11SDK_10.0.26100",
+                "version": "10.0.26100.0",
+                "type": "MSI",
+                "chip": null,
+                "language": null,
+                "payloads": [
+                    {
+                        "fileName": SDK_PAYLOAD_NAME,
+                        "url": payload_url,
+                        "sha256": payload_sha,
+                        "size": payload_size
+                    }
+                ],
+                "dependencies": {},
+                "machineArch": null,
+                "productArch": null
+            }
+        ]
+    })
+    .to_string()
+}
+
+fn get_cli_binary_path() -> PathBuf {
+    let exe_name = if cfg!(windows) {
+        "msvc-kit.exe"
+    } else {
+        "msvc-kit"
+    };
+    let exe_dir = std::env::current_exe()
+        .expect("current exe")
+        .parent()
+        .expect("parent")
+        .to_path_buf();
+    let mut dir = exe_dir.clone();
+    for _ in 0..6 {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+        if !dir.pop() {
+            break;
+        }
+    }
+    exe_dir.join(exe_name)
+}
+
+fn write_cli_config(config_path: &Path, target: &Path, cache: &Path) {
+    std::fs::write(
+        config_path,
+        format!(
+            "install_dir = '{}'\ncache_dir = '{}'\ndefault_arch = 'x64'\nverify_hashes = true\nparallel_downloads = 4\n",
+            target.display(),
+            cache.display()
+        ),
+    )
+    .unwrap();
+}
+
+fn run_cli_apply(plan_path: &Path, config_path: &Path) -> std::process::Output {
+    std::process::Command::new(get_cli_binary_path())
+        .args([
+            "apply",
+            plan_path.to_str().expect("utf-8 plan path"),
+            "--config",
+            config_path.to_str().expect("utf-8 config path"),
+        ])
+        .env_remove("MSVC_KIT_DIR")
+        .output()
+        .expect("run msvc-kit apply")
+}
+
+#[tokio::test]
+async fn cli_apply_msvc_installs_pinned_payload_through_transaction() {
+    let mut server = mockito::Server::new_async().await;
+    let payload = payload_bytes();
+    let payload_sha = compute_hash(&payload);
+    let vsman = msvc_manifest_body(
+        &format!("{}/payload", server.url()),
+        &payload_sha,
+        payload.len() as u64,
+    );
+    let vsman_sha = compute_hash(vsman.as_bytes());
+    let channel = channel_body(&format!("{}/manifest", server.url()), &vsman_sha);
+    let selector = serve_manifests(
+        &mut server,
+        &channel,
+        &vsman,
+        FetchCounts {
+            // plan + CLI revalidation + CLI download
+            channel_full: 3,
+            vsman_full: 1,
+            vsman_304: 2,
+        },
+    )
+    .await;
+    let _payload = server
+        .mock("GET", "/payload")
+        .with_status(200)
+        .with_body(&payload)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let cache = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let target = base.path().join("target");
+    let plan = create_install_plan(&plan_options(&selector, cache.path(), &target))
+        .await
+        .unwrap();
+    assert!(
+        plan.blocking_conflicts.is_empty(),
+        "{:?}",
+        plan.blocking_conflicts
+    );
+
+    let plan_path = base.path().join("plan.json");
+    std::fs::write(&plan_path, serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
+    let config_path = base.path().join("config.toml");
+    write_cli_config(&config_path, &target, cache.path());
+
+    let output = run_cli_apply(&plan_path, &config_path);
+    assert!(
+        output.status.success(),
+        "CLI apply failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        target.join(PAYLOAD_ENTRY).is_file(),
+        "the pinned payload must be extracted through the transaction"
+    );
+}
+
+#[tokio::test]
+async fn cli_apply_sdk_passes_official_digest_to_the_extraction_boundary() {
+    let mut server = mockito::Server::new_async().await;
+    // Deliberately not a real MSI: extraction fails, but it must fail *after*
+    // the official digest was checked, not because the CLI lost the digest.
+    let payload = b"not-a-real-msi".to_vec();
+    let payload_sha = compute_hash(&payload);
+    let vsman = sdk_manifest_body(
+        &format!("{}/payload", server.url()),
+        &payload_sha,
+        payload.len() as u64,
+    );
+    let vsman_sha = compute_hash(vsman.as_bytes());
+    let channel = channel_body(&format!("{}/manifest", server.url()), &vsman_sha);
+    let selector = serve_manifests(
+        &mut server,
+        &channel,
+        &vsman,
+        FetchCounts {
+            channel_full: 3,
+            vsman_full: 1,
+            vsman_304: 2,
+        },
+    )
+    .await;
+    let _payload = server
+        .mock("GET", "/payload")
+        .with_status(200)
+        .with_body(&payload)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let cache = tempfile::tempdir().unwrap();
+    let base = tempfile::tempdir().unwrap();
+    let target = base.path().join("target");
+    let options = PlanOptions {
+        msvc_version: None,
+        sdk_version: Some("10.0.26100.0".to_string()),
+        target_dir: target.clone(),
+        arch: msvc_kit::Architecture::X64,
+        host_arch: Some(msvc_kit::Architecture::X64),
+        vs_channel: Some(selector.to_string()),
+        include_components: vec![],
+        exclude_patterns: vec![],
+        manifest_cache_dir: cache.path().to_path_buf(),
+        include_msvc: false,
+        include_sdk: true,
+    };
+    let plan = create_install_plan(&options).await.unwrap();
+    assert!(
+        plan.blocking_conflicts.is_empty(),
+        "SDK plan conflicts: {:?}",
+        plan.blocking_conflicts
+    );
+    assert_eq!(plan.resolved.sdk_version.as_deref(), Some("10.0.26100.0"));
+
+    let plan_path = base.path().join("plan.json");
+    std::fs::write(&plan_path, serde_json::to_vec_pretty(&plan).unwrap()).unwrap();
+    let config_path = base.path().join("config.toml");
+    write_cli_config(&config_path, &target, cache.path());
+
+    let output = run_cli_apply(&plan_path, &config_path);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "a non-MSI payload named .msi must fail extraction"
+    );
+    assert!(
+        !stderr.contains("no official SHA256"),
+        "the CLI must pass the download digest into the transaction, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.trim().is_empty(),
+        "expected an extraction failure after the digest check, got:\n{stderr}"
+    );
+}

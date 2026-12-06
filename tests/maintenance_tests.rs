@@ -240,3 +240,118 @@ async fn repair_fails_closed_without_the_cached_payload() {
     // Nothing was mutated: the tampered bytes are still there.
     assert_eq!(std::fs::read(fixture.path(FILE_A)).unwrap(), b"tampered");
 }
+
+/// Create a directory reparse point at `link` targeting `target`. Windows
+/// uses a junction (`mklink /J`, no elevation needed); Unix uses a symlink.
+fn make_directory_link(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        // `mklink` treats a forward slash as a switch prefix, so manifest-style
+        // paths (`VC/Tools/...`) must be normalized to backslashes first.
+        let link = link.display().to_string().replace('/', "\\");
+        let target = target.display().to_string().replace('/', "\\");
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+}
+
+fn installed_manifest_path(root: &Path) -> PathBuf {
+    let dir = root.join(".msvc-kit").join("installed-manifests");
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected one installed manifest: {entries:?}"
+    );
+    entries.pop().unwrap()
+}
+
+/// P1: clean must validate every ancestor directory, not only the final file.
+/// A junction planted at an intermediate directory must not let hash
+/// verification or deletion escape the install root; the manifest (and its
+/// ownership records) must also survive an unsafe/partial clean so a later
+/// repair still has a record of what remained.
+#[tokio::test]
+async fn clean_refuses_parent_junction_and_keeps_external_sentinel() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+
+    // Build an outside tree whose child has exactly the recorded digest.
+    let outside = fixture._guard.path().join("outside-clean");
+    let outside_file = outside.join("x64").join("cl.exe");
+    std::fs::create_dir_all(outside_file.parent().unwrap()).unwrap();
+    std::fs::write(&outside_file, b"cl-bytes").unwrap();
+    std::fs::write(outside.join("sentinel.txt"), b"keep").unwrap();
+
+    // Replace the intermediate Hostx64 directory with a junction to the
+    // outside tree. The manifest still records the path under it.
+    let host_dir = fixture.root.join("VC/Tools/MSVC/14.45.1/bin/Hostx64");
+    std::fs::remove_dir_all(&host_dir).unwrap();
+    if !make_directory_link(&host_dir, &outside) {
+        // On Windows `mklink /J` works in a temp dir without elevation; a
+        // failure means the regression is not actually being tested, so make
+        // it loud rather than silently skipping to a false green.
+        if cfg!(windows) {
+            panic!("failed to create the junction this Windows regression requires");
+        }
+        eprintln!("SKIP: cannot create a directory reparse point");
+        return;
+    }
+
+    let manifest_path = installed_manifest_path(&fixture.root);
+    let manifest_before = std::fs::read(&manifest_path).unwrap();
+
+    let report = clean_installation(
+        &fixture.root,
+        &CleanSelection::Component {
+            component: "msvc".to_string(),
+            version: Some(VERSION.to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        std::fs::read(&outside_file).is_ok_and(|bytes| bytes == b"cl-bytes"),
+        "clean must not delete a file reached through a parent junction"
+    );
+    assert_eq!(
+        std::fs::read(outside.join("sentinel.txt")).unwrap(),
+        b"keep"
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.contains("reparse point")),
+        "clean must report the unsafe path instead of treating it as a normal file: {:?}",
+        report.errors
+    );
+    assert!(
+        manifest_path.exists(),
+        "an unsafe/partial clean must not retire the installed manifest"
+    );
+    assert_eq!(
+        std::fs::read(&manifest_path).unwrap(),
+        manifest_before,
+        "the manifest bytes must be preserved for a later repair"
+    );
+
+    // FILE_B was reachable and unchanged; it may have been removed, but the
+    // manifest still documents it so verify/repair can observe the state.
+    assert!(!fixture.path(FILE_B).exists());
+}

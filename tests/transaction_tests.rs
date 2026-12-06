@@ -489,7 +489,8 @@ async fn needs_recovery_blocks_new_transactions_until_resolved() {
         "error hint still references the removed recover command: {error}"
     );
     assert!(
-        error.to_string().contains("re-running install") || error.to_string().contains("auto-recovers"),
+        error.to_string().contains("re-running install")
+            || error.to_string().contains("auto-recovers"),
         "error hint must explain that install auto-recovers: {error}"
     );
 
@@ -905,10 +906,14 @@ async fn msi_payload_with_wrong_digest_is_rejected() {
 fn make_directory_link(link: &Path, target: &Path) -> bool {
     #[cfg(windows)]
     {
+        // `mklink` treats a forward slash as a switch prefix, so manifest-style
+        // paths (`VC/Tools/...`) must be normalized to backslashes first.
+        let link = link.display().to_string().replace('/', "\\");
+        let target = target.display().to_string().replace('/', "\\");
         std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
+            .arg(&link)
+            .arg(&target)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -1666,25 +1671,23 @@ async fn commit_rechecks_replace_target_before_backup() {
     );
 }
 
-/// Residual TOCTOU window — create path: the junction is planted *after* the
-/// final `current_hash`/`prepare_target` check has passed and immediately
-/// before `std::fs::copy`. There is no further path validation in between in
-/// the current implementation, so the copy follows the swapped path. This
-/// test pins that reality rather than pretending the check closes the race.
-///
-/// Closing it requires handle-relative operations (a directory handle plus
-/// `openat`/`NtCreateFile`-style calls), which the current `std::fs` code does
-/// not use. See the "Residual TOCTOU risk" section in the transaction module.
+/// TOCTOU create path: the swap is attempted *after* the final validation and
+/// immediately before the file write. Validation and the write must be bound
+/// to the same directory objects, so the external destination must keep its
+/// original bytes even when the attacker wins the timing race.
+#[cfg(windows)]
 #[tokio::test]
-async fn toctou_create_final_window_is_documented_residual_risk() {
+async fn toctou_create_after_final_check_does_not_write_outside() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     let fx = Fixture::new(&[(REL_FILE, b"content")]);
     let outside = fx._guard.path().join("outside-create-final");
-    // The copy must have a destination inside the swapped-in tree; otherwise
-    // it would fail for "directory missing" and prove nothing about the race.
-    std::fs::create_dir_all(outside.join("Tools").join("plan")).unwrap();
+    // This is the exact destination the old implementation wrote through the
+    // junction. With the fix it must keep its bytes.
+    let outside_file = outside.join("Tools").join("plan").join("file.txt");
+    std::fs::create_dir_all(outside_file.parent().unwrap()).unwrap();
+    std::fs::write(&outside_file, b"keep").unwrap();
     std::fs::write(outside.join("sentinel.txt"), b"keep").unwrap();
 
     let root = fx.root.clone();
@@ -1710,20 +1713,20 @@ async fn toctou_create_final_window_is_documented_residual_risk() {
         .unwrap();
     let merged = tx.merge(std::slice::from_ref(&staged)).unwrap();
 
-    let outcome = tx.commit(&merged).await;
+    let _outcome = tx.commit(&merged).await;
     if !swapped.load(Ordering::SeqCst) {
-        eprintln!("SKIP: cannot create a directory reparse point");
-        return;
+        // The pinned directory handles deliberately deny rename/delete, so on
+        // Windows the swap may be blocked. That is the fix working; the
+        // sentinel assertions below still run in either case.
+        eprintln!("junction swap blocked by pinned directory handles");
     }
 
-    // The final check-to-use window is real: the write succeeds *through* the
-    // link planted after the last validation. This is the residual risk; the
-    // test deliberately asserts it instead of claiming the window is closed.
-    outcome.expect("copy after the final check must follow the swapped path");
+    // The boundary must hold: the external file and sentinel keep their bytes
+    // regardless of whether the commit itself succeeded or failed.
     assert_eq!(
-        std::fs::read(outside.join("Tools").join("plan").join("file.txt")).unwrap(),
-        b"content",
-        "the file was written through the junction planted after the final check"
+        std::fs::read(&outside_file).unwrap(),
+        b"keep",
+        "the write must not follow a junction planted after the final validation"
     );
     assert_eq!(
         std::fs::read(outside.join("sentinel.txt")).unwrap(),
@@ -1731,21 +1734,18 @@ async fn toctou_create_final_window_is_documented_residual_risk() {
     );
 }
 
-/// Residual TOCTOU window — replace path: the junction is planted *after*
-/// the final `current_hash` + backup-path reparse guard and immediately
-/// before `std::fs::rename`. The backup rename follows the link and moves a
-/// file from outside the root into the transaction backup directory; the
-/// following install copy is refused by its own fresh re-check, so the commit
-/// fails, but the boundary violation already happened. Same conclusion as
-/// above: repeated path checks narrow but do not eliminate the check-to-use
-/// race.
+/// TOCTOU replace path: the swap is attempted *after* the final validation and
+/// immediately before the backup rename. The rename must use a handle to the
+/// validated file object, so an outside file must not be moved into the
+/// transaction backup even when the junction appears in the race window.
+#[cfg(windows)]
 #[tokio::test]
-async fn toctou_replace_final_window_is_documented_residual_risk() {
+async fn toctou_replace_after_final_check_does_not_move_outside_file() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     let fx = Fixture::new(&[(REL_FILE, b"new-bytes")]);
-    fx.make_legacy_with_conflicting_file(REL_FILE, b"old-bytes");
+    write_owned_file(&fx.root, REL_FILE, b"old-bytes");
     let outside = fx._guard.path().join("outside-replace-final");
     let outside_file = outside.join("Tools").join("plan").join("file.txt");
     std::fs::create_dir_all(outside_file.parent().unwrap()).unwrap();
@@ -1775,40 +1775,17 @@ async fn toctou_replace_final_window_is_documented_residual_risk() {
         .unwrap();
     let merged = tx.merge(std::slice::from_ref(&staged)).unwrap();
 
-    let outcome = tx.commit(&merged).await;
+    let _outcome = tx.commit(&merged).await;
     if !swapped.load(Ordering::SeqCst) {
-        eprintln!("SKIP: cannot create a directory reparse point");
-        return;
+        // The pinned directory handles deliberately deny rename/delete, so on
+        // Windows the swap may be blocked. That is the fix working; the
+        // sentinel assertions below still run in either case.
+        eprintln!("junction swap blocked by pinned directory handles");
     }
 
-    // The backup rename followed the link planted after the final validation:
-    // the outside file was moved into this transaction's backup directory. The
-    // install copy that follows is then refused by its own fresh re-check, so
-    // the commit fails — but the boundary violation already happened. That is
-    // exactly the residual risk this test pins.
     assert!(
-        outcome.is_err(),
-        "the later install re-check should stop the commit after the rename: {outcome:?}"
-    );
-    let error = outcome.unwrap_err();
-    assert!(
-        error.to_string().contains("reparse point"),
-        "expected the install re-check to refuse the swapped path, got: {error}"
-    );
-    assert!(
-        !outside_file.exists(),
-        "the backup rename moved the outside file through the junction"
-    );
-    let backup_dir = single_transaction_dir(&fx.root).join("backup");
-    let backups: Vec<PathBuf> = std::fs::read_dir(&backup_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(backups.len(), 1, "expected one backup file: {backups:?}");
-    assert_eq!(
-        std::fs::read(&backups[0]).unwrap(),
-        b"old-bytes",
-        "the outside file's bytes were moved into the backup directory"
+        std::fs::read(&outside_file).is_ok_and(|bytes| bytes == b"old-bytes"),
+        "the backup rename must not move an outside file through a junction"
     );
     assert_eq!(
         std::fs::read(outside.join("sentinel.txt")).unwrap(),
