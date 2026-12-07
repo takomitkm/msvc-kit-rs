@@ -58,10 +58,7 @@ parallel_downloads = 4
     .expect("write isolated config");
 }
 
-fn run_cache_gc(
-    base: &Path,
-    extra: &[&str],
-) -> std::process::Output {
+fn run_cache_gc(base: &Path, extra: &[&str]) -> std::process::Output {
     let config_path = base.join("config.toml");
     write_isolated_config(&config_path, base);
 
@@ -113,7 +110,11 @@ fn run_cache_import(base: &Path) -> PathBuf {
         .env_remove("MSVC_KIT_DIR")
         .output()
         .expect("run msvc-kit cache import");
-    assert!(output.status.success(), "import failed: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     source
 }
 
@@ -137,13 +138,20 @@ fn cache_gc_is_dry_run_by_default_and_deletes_only_with_flag() {
         stdout.contains("dry run - nothing deleted (pass --apply to delete)"),
         "default gc must report dry-run, got: {stdout}"
     );
-    assert_eq!(blob_count(&base_path), before, "default gc must not delete blobs");
+    assert_eq!(
+        blob_count(&base_path),
+        before,
+        "default gc must not delete blobs"
+    );
 
     // Explicit --apply -> actually sweeps the unreferenced blob.
     let out = run_cache_gc(&base_path, &["--apply"]);
     assert!(out.status.success(), "gc --apply failed");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(!stdout.contains("pass --apply to delete"), "apply ran as dry run");
+    assert!(
+        !stdout.contains("pass --apply to delete"),
+        "apply ran as dry run"
+    );
     assert_eq!(
         blob_count(&base_path),
         0,
@@ -161,7 +169,11 @@ fn cache_gc_force_help_documents_apply_flag() {
             "gc",
             "--help",
             "--config",
-            config_path.path().join("config.toml").to_str().expect("utf-8 config"),
+            config_path
+                .path()
+                .join("config.toml")
+                .to_str()
+                .expect("utf-8 config"),
         ])
         .output()
         .expect("run msvc-kit cache gc --help");

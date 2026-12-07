@@ -449,7 +449,7 @@ async fn fault_injection_matrix_recovers_to_safe_states() {
 async fn backup_fault_points_roll_back_to_original_bytes() {
     for point in [FaultPoint::BeforeBackup, FaultPoint::AfterBackup] {
         let fx = Fixture::new(&[(REL_FILE, b"new-bytes")]);
-        fx.make_legacy_with_conflicting_file(REL_FILE, b"original-bytes");
+        write_owned_file(&fx.root, REL_FILE, b"original-bytes");
 
         let result = run_commit(&fx.root, &fx.payload, FaultHook::with_points(&[point])).await;
         assert!(result.is_err(), "{point:?} must fail the commit");
@@ -489,7 +489,8 @@ async fn needs_recovery_blocks_new_transactions_until_resolved() {
         "error hint still references the removed recover command: {error}"
     );
     assert!(
-        error.to_string().contains("re-running install") || error.to_string().contains("auto-recovers"),
+        error.to_string().contains("re-running install")
+            || error.to_string().contains("auto-recovers"),
         "error hint must explain that install auto-recovers: {error}"
     );
 
@@ -508,7 +509,7 @@ async fn needs_recovery_blocks_new_transactions_until_resolved() {
 #[tokio::test]
 async fn explicit_rollback_restores_original_bytes_and_marks_journal() {
     let fx = Fixture::new(&[(REL_FILE, b"new-bytes")]);
-    fx.make_legacy_with_conflicting_file(REL_FILE, b"original-bytes");
+    write_owned_file(&fx.root, REL_FILE, b"original-bytes");
 
     // The wiring path: commit fails at an injected point, the caller calls
     // rollback explicitly, and the original bytes come back.
@@ -735,8 +736,8 @@ async fn commit_rejects_symlink_under_install_root() {
 #[tokio::test]
 async fn rollback_restores_colliding_backup_names_independently() {
     let fx = Fixture::new(&[("a/b", b"new-b"), ("a__b", b"new-double")]);
-    fx.make_legacy_with_conflicting_file("a/b", b"orig-b");
-    fx.make_legacy_with_conflicting_file("a__b", b"orig-double");
+    write_owned_file(&fx.root, "a/b", b"orig-b");
+    write_owned_file(&fx.root, "a__b", b"orig-double");
 
     // Commit a crash at BeforeOwnershipWrite -> caller triggers rollback; both
     // files were replaced (backed up) and must come back to their own
@@ -913,6 +914,25 @@ fn make_directory_link(link: &Path, target: &Path) -> bool {
             .stderr(std::process::Stdio::null())
             .status()
             .is_ok_and(|status| status.success())
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (link, target);
+        false
+    }
+}
+
+/// Create a file symlink at `link` targeting `target`. Windows needs
+/// developer mode or elevation for file symlinks (unlike junctions); returns
+/// false when the platform refuses to create it.
+fn make_file_link(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(target, link).is_ok()
     }
     #[cfg(unix)]
     {
@@ -1588,7 +1608,7 @@ async fn commit_rechecks_replace_target_before_backup() {
     use std::sync::Arc;
 
     let fx = Fixture::new(&[(REL_FILE, b"new-bytes")]);
-    fx.make_legacy_with_conflicting_file(REL_FILE, b"old-bytes");
+    write_owned_file(&fx.root, REL_FILE, b"old-bytes");
     // Outside tree the junction targets; it already mirrors the old file so a
     // backup/install through the link would touch it. A sentinel proves no
     // unrelated bytes leaked.
@@ -1666,39 +1686,51 @@ async fn commit_rechecks_replace_target_before_backup() {
     );
 }
 
-/// Residual TOCTOU window — create path: the junction is planted *after* the
-/// final `current_hash`/`prepare_target` check has passed and immediately
-/// before `std::fs::copy`. There is no further path validation in between in
-/// the current implementation, so the copy follows the swapped path. This
-/// test pins that reality rather than pretending the check closes the race.
+/// Security: a directory junction swapped in at the last pre-write boundary
+/// must not redirect the installed file.
 ///
-/// Closing it requires handle-relative operations (a directory handle plus
-/// `openat`/`NtCreateFile`-style calls), which the current `std::fs` code does
-/// not use. See the "Residual TOCTOU risk" section in the transaction module.
+/// The fault hook fires after the destination parent directory handle has
+/// been pinned and immediately before the file is created. The create is
+/// applied relative to that pinned handle, so the write is confined to the
+/// real (now detached) directory; it cannot reach the junction target. The
+/// commit then fails closed because the visible path no longer resolves to
+/// the object that was written, and nothing outside the root is modified.
 #[tokio::test]
-async fn toctou_create_final_window_is_documented_residual_risk() {
+async fn create_race_after_parent_pin_fails_closed_without_escape() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     let fx = Fixture::new(&[(REL_FILE, b"content")]);
-    let outside = fx._guard.path().join("outside-create-final");
-    // The copy must have a destination inside the swapped-in tree; otherwise
-    // it would fail for "directory missing" and prove nothing about the race.
+    let outside = fx._guard.path().join("outside-create-race");
+    // The junction target already has the matching directory shape; the
+    // pre-fix implementation would write the file through the junction here.
     std::fs::create_dir_all(outside.join("Tools").join("plan")).unwrap();
     std::fs::write(outside.join("sentinel.txt"), b"keep").unwrap();
+    let outside_entries_before = std::fs::read_dir(&outside).unwrap().count();
 
     let root = fx.root.clone();
     let outside_for_action = outside.clone();
     let swapped = Arc::new(AtomicBool::new(false));
     let swapped_for_action = Arc::clone(&swapped);
     let hooks = FaultHook::with_action(FaultPoint::AfterInstallCheck, move || {
+        // Prefer renaming the real directory aside: the pinned child handle
+        // keeps pointing at it, which is exactly the property under test.
+        // Fall back to deleting it when the platform refuses the rename while
+        // a descendant handle is open.
         let vc = root.join("VC");
-        let _ = std::fs::remove_dir_all(&vc);
-        let ok = make_directory_link(&vc, &outside_for_action);
+        let moved = root.join("VC-real");
+        let renamed = std::fs::rename(&vc, &moved).is_ok();
+        let ok = if renamed {
+            make_directory_link(&vc, &outside_for_action)
+        } else {
+            let _ = std::fs::remove_dir_all(&vc);
+            make_directory_link(&vc, &outside_for_action)
+        };
         swapped_for_action.store(ok, Ordering::SeqCst);
     });
 
     let mut tx = transaction::Transaction::begin(&fx.root, "plan", hooks).unwrap();
+    let tx_id = tx.transaction_id().to_string();
     let staged = tx
         .stage_package(
             PKG,
@@ -1716,41 +1748,70 @@ async fn toctou_create_final_window_is_documented_residual_risk() {
         return;
     }
 
-    // The final check-to-use window is real: the write succeeds *through* the
-    // link planted after the last validation. This is the residual risk; the
-    // test deliberately asserts it instead of claiming the window is closed.
-    outcome.expect("copy after the final check must follow the swapped path");
-    assert_eq!(
-        std::fs::read(outside.join("Tools").join("plan").join("file.txt")).unwrap(),
-        b"content",
-        "the file was written through the junction planted after the final check"
+    // The commit must fail closed rather than record a false success.
+    assert!(
+        outcome.is_err(),
+        "commit must fail closed after the substitution: {outcome:?}"
     );
+
+    // No file was created in the outside directory.
+    let leaked = outside.join("Tools").join("plan").join("file.txt");
+    assert!(
+        !leaked.exists(),
+        "the install write escaped through the junction"
+    );
+    // Outside sentinels and directory entries are untouched.
     assert_eq!(
         std::fs::read(outside.join("sentinel.txt")).unwrap(),
-        b"keep"
+        b"keep",
+        "outside sentinel must be untouched"
+    );
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        outside_entries_before,
+        "external directory entries were modified"
+    );
+
+    // No false Committed state is recorded.
+    assert!(!transaction::journal_has_committed(
+        &fx.root
+            .join(".msvc-kit")
+            .join("transactions")
+            .join(&tx_id)
+            .join("journal.jsonl")
+    ));
+
+    // The transaction is left in the explicit recoverable state instead of
+    // being reported as a clean rollback.
+    let report = transaction::recover_pending(&fx.root).await.unwrap();
+    assert_eq!(report.needs_recovery, vec![tx_id.clone()], "{report:?}");
+    assert!(
+        report.rolled_back.is_empty() && report.cleaned_staging.is_empty(),
+        "a refused rollback must not be reported as success: {report:?}"
     );
 }
 
-/// Residual TOCTOU window — replace path: the junction is planted *after*
-/// the final `current_hash` + backup-path reparse guard and immediately
-/// before `std::fs::rename`. The backup rename follows the link and moves a
-/// file from outside the root into the transaction backup directory; the
-/// following install copy is refused by its own fresh re-check, so the commit
-/// fails, but the boundary violation already happened. Same conclusion as
-/// above: repeated path checks narrow but do not eliminate the check-to-use
-/// race.
+/// Security: a directory junction swapped in at the last pre-backup boundary
+/// must not move a file from outside the root.
+///
+/// The fault hook fires after the source and destination parent directory
+/// handles have been pinned and immediately before the backup rename. The
+/// rename is applied relative to those handles, so it can only move an entry
+/// that lives in the real source directory. The outside file stays exactly
+/// where it was, and no file is moved into the transaction backup directory.
 #[tokio::test]
-async fn toctou_replace_final_window_is_documented_residual_risk() {
+async fn replace_race_after_parent_pin_fails_closed_without_escape() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
     let fx = Fixture::new(&[(REL_FILE, b"new-bytes")]);
-    fx.make_legacy_with_conflicting_file(REL_FILE, b"old-bytes");
-    let outside = fx._guard.path().join("outside-replace-final");
+    write_owned_file(&fx.root, REL_FILE, b"old-bytes");
+    let outside = fx._guard.path().join("outside-replace-race");
     let outside_file = outside.join("Tools").join("plan").join("file.txt");
     std::fs::create_dir_all(outside_file.parent().unwrap()).unwrap();
     std::fs::write(&outside_file, b"old-bytes").unwrap();
     std::fs::write(outside.join("sentinel.txt"), b"keep").unwrap();
+    let outside_entries_before = std::fs::read_dir(&outside).unwrap().count();
 
     let root = fx.root.clone();
     let outside_for_action = outside.clone();
@@ -1764,6 +1825,7 @@ async fn toctou_replace_final_window_is_documented_residual_risk() {
     });
 
     let mut tx = transaction::Transaction::begin(&fx.root, "plan", hooks).unwrap();
+    let tx_id = tx.transaction_id().to_string();
     let staged = tx
         .stage_package(
             PKG,
@@ -1780,40 +1842,447 @@ async fn toctou_replace_final_window_is_documented_residual_risk() {
         eprintln!("SKIP: cannot create a directory reparse point");
         return;
     }
-
-    // The backup rename followed the link planted after the final validation:
-    // the outside file was moved into this transaction's backup directory. The
-    // install copy that follows is then refused by its own fresh re-check, so
-    // the commit fails — but the boundary violation already happened. That is
-    // exactly the residual risk this test pins.
     assert!(
         outcome.is_err(),
-        "the later install re-check should stop the commit after the rename: {outcome:?}"
+        "commit must fail closed after the substitution: {outcome:?}"
     );
-    let error = outcome.unwrap_err();
-    assert!(
-        error.to_string().contains("reparse point"),
-        "expected the install re-check to refuse the swapped path, got: {error}"
+
+    // The outside file remains at its original location, byte-identical.
+    assert_eq!(
+        std::fs::read(&outside_file).unwrap(),
+        b"old-bytes",
+        "the outside source file was moved or modified"
     );
-    assert!(
-        !outside_file.exists(),
-        "the backup rename moved the outside file through the junction"
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        outside_entries_before,
+        "external directory entries were modified"
     );
+
+    // No file was moved into the transaction backup directory.
     let backup_dir = single_transaction_dir(&fx.root).join("backup");
     let backups: Vec<PathBuf> = std::fs::read_dir(&backup_dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    assert_eq!(backups.len(), 1, "expected one backup file: {backups:?}");
+    assert!(
+        backups.is_empty(),
+        "a file was moved into the transaction backup directory: {backups:?}"
+    );
+
+    // Recovery remains consistent and the transaction is not falsely committed.
+    assert!(!transaction::journal_has_committed(
+        &fx.root
+            .join(".msvc-kit")
+            .join("transactions")
+            .join(&tx_id)
+            .join("journal.jsonl")
+    ));
+    let report = transaction::recover_pending(&fx.root).await.unwrap();
+    assert_eq!(report.needs_recovery, vec![tx_id.clone()], "{report:?}");
+    assert!(report.rolled_back.is_empty(), "{report:?}");
+}
+
+/// Security: replacing a *nested* intermediate component (deeper than the
+/// top-level tree) is refused just like a top-level swap.
+#[tokio::test]
+async fn nested_intermediate_replacement_fails_closed_without_escape() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let fx = Fixture::new(&[(REL_FILE, b"content")]);
+    let outside = fx._guard.path().join("outside-nested-race");
+    std::fs::create_dir_all(outside.join("plan")).unwrap();
+    std::fs::write(outside.join("sentinel.txt"), b"keep").unwrap();
+    let outside_entries_before = std::fs::read_dir(&outside).unwrap().count();
+
+    let root = fx.root.clone();
+    let outside_for_action = outside.clone();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_for_action = Arc::clone(&swapped);
+    let hooks = FaultHook::with_action(FaultPoint::AfterInstallCheck, move || {
+        let tools = root.join("VC").join("Tools");
+        let moved = root.join("VC").join("Tools-real");
+        let renamed = std::fs::rename(&tools, &moved).is_ok();
+        let ok = if renamed {
+            make_directory_link(&tools, &outside_for_action)
+        } else {
+            let _ = std::fs::remove_dir_all(&tools);
+            make_directory_link(&tools, &outside_for_action)
+        };
+        swapped_for_action.store(ok, Ordering::SeqCst);
+    });
+
+    let mut tx = transaction::Transaction::begin(&fx.root, "plan", hooks).unwrap();
+    let staged = tx
+        .stage_package(
+            PKG,
+            std::slice::from_ref(&fx.payload),
+            &HashMap::new(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+    let merged = tx.merge(std::slice::from_ref(&staged)).unwrap();
+
+    let outcome = tx.commit(&merged).await;
+    if !swapped.load(Ordering::SeqCst) {
+        eprintln!("SKIP: cannot create a directory reparse point");
+        return;
+    }
+    assert!(
+        outcome.is_err(),
+        "nested substitution must fail closed: {outcome:?}"
+    );
+    assert!(
+        !outside.join("plan").join("file.txt").exists(),
+        "the install write escaped through the nested junction"
+    );
     assert_eq!(
-        std::fs::read(&backups[0]).unwrap(),
+        std::fs::read_dir(&outside).unwrap().count(),
+        outside_entries_before
+    );
+}
+
+/// Security: a symlink planted at the final file name must not be followed
+/// when the new file is created.
+#[tokio::test]
+async fn final_component_symlink_substitution_fails_closed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let fx = Fixture::new(&[(REL_FILE, b"content")]);
+    let outside = fx._guard.path().join("outside-file-link");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_file = outside.join("target.txt");
+    std::fs::write(&outside_file, b"outside-bytes").unwrap();
+
+    let root = fx.root.clone();
+    let outside_for_action = outside_file.clone();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_for_action = Arc::clone(&swapped);
+    let hooks = FaultHook::with_action(FaultPoint::AfterInstallCheck, move || {
+        let target = root.join(REL_FILE);
+        let _ = std::fs::remove_file(&target);
+        let ok = make_file_link(&target, &outside_for_action);
+        swapped_for_action.store(ok, Ordering::SeqCst);
+    });
+
+    let mut tx = transaction::Transaction::begin(&fx.root, "plan", hooks).unwrap();
+    let staged = tx
+        .stage_package(
+            PKG,
+            std::slice::from_ref(&fx.payload),
+            &HashMap::new(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+    let merged = tx.merge(std::slice::from_ref(&staged)).unwrap();
+
+    let outcome = tx.commit(&merged).await;
+    if !swapped.load(Ordering::SeqCst) {
+        eprintln!("SKIP: cannot create a file symlink on this platform");
+        return;
+    }
+    assert!(
+        outcome.is_err(),
+        "a final-component symlink must fail closed: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read(&outside_file).unwrap(),
+        b"outside-bytes",
+        "the install must never write through a final-component symlink"
+    );
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        1,
+        "no external directory entries may be added"
+    );
+}
+
+/// Security: replacing the transaction backup directory with a junction must
+/// fail before anything is moved into it.
+#[tokio::test]
+async fn backup_directory_substitution_fails_closed_without_escape() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let fx = Fixture::new(&[(REL_FILE, b"new-bytes")]);
+    write_owned_file(&fx.root, REL_FILE, b"old-bytes");
+    let outside = fx._guard.path().join("outside-backup-dir");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("sentinel.txt"), b"keep").unwrap();
+
+    let root = fx.root.clone();
+    let outside_for_action = outside.clone();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_for_action = Arc::clone(&swapped);
+    let hooks = FaultHook::with_action(FaultPoint::BeforeBackup, move || {
+        let transactions = root.join(".msvc-kit").join("transactions");
+        let tx_dir = std::fs::read_dir(&transactions)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let backup = tx_dir.join("backup");
+        let _ = std::fs::remove_dir_all(&backup);
+        let ok = make_directory_link(&backup, &outside_for_action);
+        swapped_for_action.store(ok, Ordering::SeqCst);
+    });
+
+    let mut tx = transaction::Transaction::begin(&fx.root, "plan", hooks).unwrap();
+    let staged = tx
+        .stage_package(
+            PKG,
+            std::slice::from_ref(&fx.payload),
+            &HashMap::new(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+    let merged = tx.merge(std::slice::from_ref(&staged)).unwrap();
+
+    let outcome = tx.commit(&merged).await;
+    if !swapped.load(Ordering::SeqCst) {
+        eprintln!("SKIP: cannot create a directory reparse point");
+        return;
+    }
+    assert!(
+        outcome.is_err(),
+        "backup substitution must fail closed: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        1,
+        "no file may be moved into a substituted backup directory"
+    );
+}
+
+/// Security: replacing the transaction workspace itself with a junction must
+/// fail before the journal or the staging tree is written through it.
+#[tokio::test]
+async fn transaction_directory_substitution_fails_closed_without_escape() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let fx = Fixture::new(&[(REL_FILE, b"content")]);
+    let outside = fx._guard.path().join("outside-tx-dir");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("sentinel.txt"), b"keep").unwrap();
+    let outside_entries_before = std::fs::read_dir(&outside).unwrap().count();
+
+    let root = fx.root.clone();
+    let outside_for_action = outside.clone();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_for_action = Arc::clone(&swapped);
+    let hooks = FaultHook::with_action(FaultPoint::BeforeInstall, move || {
+        let transactions = root.join(".msvc-kit").join("transactions");
+        let tx_dir = std::fs::read_dir(&transactions)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let _ = std::fs::remove_dir_all(&tx_dir);
+        let ok = make_directory_link(&tx_dir, &outside_for_action);
+        swapped_for_action.store(ok, Ordering::SeqCst);
+    });
+
+    let mut tx = transaction::Transaction::begin(&fx.root, "plan", hooks).unwrap();
+    let staged = tx
+        .stage_package(
+            PKG,
+            std::slice::from_ref(&fx.payload),
+            &HashMap::new(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+    let merged = tx.merge(std::slice::from_ref(&staged)).unwrap();
+
+    let outcome = tx.commit(&merged).await;
+    if !swapped.load(Ordering::SeqCst) {
+        eprintln!("SKIP: cannot create a directory reparse point");
+        return;
+    }
+    assert!(
+        outcome.is_err(),
+        "transaction-dir substitution must fail closed: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        outside_entries_before,
+        "nothing may be written through a substituted transaction directory"
+    );
+}
+
+/// Security: replacing the ownership index with a symlink must fail closed and
+/// leave the outside file unchanged.
+#[tokio::test]
+async fn ownership_path_substitution_fails_closed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let fx = Fixture::new(&[(REL_FILE, b"content")]);
+    let outside = fx._guard.path().join("outside-ownership");
+    std::fs::create_dir_all(&outside).unwrap();
+    let outside_file = outside.join("ownership.json");
+    std::fs::write(&outside_file, b"outside-ownership").unwrap();
+
+    let root = fx.root.clone();
+    let outside_for_action = outside_file.clone();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_for_action = Arc::clone(&swapped);
+    let hooks = FaultHook::with_action(FaultPoint::BeforeOwnershipWrite, move || {
+        let ownership = root.join(".msvc-kit").join("ownership.json");
+        let _ = std::fs::remove_file(&ownership);
+        let ok = make_file_link(&ownership, &outside_for_action);
+        swapped_for_action.store(ok, Ordering::SeqCst);
+    });
+
+    let mut tx = transaction::Transaction::begin(&fx.root, "plan", hooks).unwrap();
+    let staged = tx
+        .stage_package(
+            PKG,
+            std::slice::from_ref(&fx.payload),
+            &HashMap::new(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+    let merged = tx.merge(std::slice::from_ref(&staged)).unwrap();
+
+    let outcome = tx.commit(&merged).await;
+    if !swapped.load(Ordering::SeqCst) {
+        eprintln!("SKIP: cannot create a file symlink on this platform");
+        return;
+    }
+    assert!(
+        outcome.is_err(),
+        "ownership substitution must fail closed: {outcome:?}"
+    );
+    assert_eq!(
+        std::fs::read(&outside_file).unwrap(),
+        b"outside-ownership",
+        "the ownership write must never follow an attacker-controlled link"
+    );
+}
+
+/// Security: a rollback that restores a backup must not be redirected by a
+/// junction planted at the target's parent after the crash.
+#[tokio::test]
+async fn rollback_restore_race_fails_closed_without_escape() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let fx = Fixture::new(&[(REL_FILE, b"new-bytes")]);
+    write_owned_file(&fx.root, REL_FILE, b"old-bytes");
+    let outside = fx._guard.path().join("outside-rollback");
+    let outside_file = outside.join("Tools").join("plan").join("file.txt");
+    std::fs::create_dir_all(outside_file.parent().unwrap()).unwrap();
+    std::fs::write(&outside_file, b"old-bytes").unwrap();
+    std::fs::write(outside.join("sentinel.txt"), b"keep").unwrap();
+    let outside_entries_before = std::fs::read_dir(&outside).unwrap().count();
+
+    let root = fx.root.clone();
+    let outside_for_action = outside.clone();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_for_action = Arc::clone(&swapped);
+    let hooks = FaultHook::with_action(FaultPoint::BeforeInstall, move || {
+        let vc = root.join("VC");
+        let _ = std::fs::remove_dir_all(&vc);
+        let ok = make_directory_link(&vc, &outside_for_action);
+        swapped_for_action.store(ok, Ordering::SeqCst);
+    });
+
+    let mut tx = transaction::Transaction::begin(&fx.root, "plan", hooks).unwrap();
+    let tx_id = tx.transaction_id().to_string();
+    let staged = tx
+        .stage_package(
+            PKG,
+            std::slice::from_ref(&fx.payload),
+            &HashMap::new(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+    let merged = tx.merge(std::slice::from_ref(&staged)).unwrap();
+    let outcome = tx.commit(&merged).await;
+    if !swapped.load(Ordering::SeqCst) {
+        eprintln!("SKIP: cannot create a directory reparse point");
+        return;
+    }
+    assert!(
+        outcome.is_err(),
+        "commit must fail before rollback: {outcome:?}"
+    );
+
+    // The rollback must refuse to restore through the junction.
+    let rollback = tx.rollback("raced").await;
+    assert!(rollback.is_err(), "rollback must fail closed: {rollback:?}");
+    assert_eq!(
+        std::fs::read(&outside_file).unwrap(),
         b"old-bytes",
-        "the outside file's bytes were moved into the backup directory"
+        "rollback wrote through the junction"
     );
     assert_eq!(
-        std::fs::read(outside.join("sentinel.txt")).unwrap(),
-        b"keep"
+        std::fs::read_dir(&outside).unwrap().count(),
+        outside_entries_before
     );
+    let tx_dir = fx.root.join(".msvc-kit").join("transactions").join(&tx_id);
+    assert!(tx_dir.join("needs-recovery.json").exists());
+    assert!(!read_journal(&fx.root, &tx_id).contains("rolled_back"));
+}
+
+/// Security: recovery after a crash must not restore through a junction and
+/// must leave the outside tree untouched (the existing
+/// `recovery_refuses_reparse_point_planted_after_crash` covers the same
+/// boundary through a different crash point; this one exercises the replace
+/// path's backup restore).
+#[tokio::test]
+async fn recovery_restore_race_fails_closed_without_escape() {
+    let fx = Fixture::new(&[(REL_FILE, b"new-bytes")]);
+    write_owned_file(&fx.root, REL_FILE, b"old-bytes");
+
+    // Crash after the backup rename but before the install copy.
+    let result = run_commit(
+        &fx.root,
+        &fx.payload,
+        FaultHook::with_points(&[FaultPoint::BeforeInstall]),
+    )
+    .await;
+    assert!(result.is_err());
+    let tx_dir = single_transaction_dir(&fx.root);
+    let tx_id = tx_dir.file_name().unwrap().to_string_lossy().into_owned();
+
+    let outside = fx._guard.path().join("outside-recovery");
+    let outside_file = outside.join("Tools").join("plan").join("file.txt");
+    std::fs::create_dir_all(outside_file.parent().unwrap()).unwrap();
+    std::fs::write(&outside_file, b"old-bytes").unwrap();
+    std::fs::write(outside.join("sentinel.txt"), b"keep").unwrap();
+    let outside_entries_before = std::fs::read_dir(&outside).unwrap().count();
+    let vc = fx.root.join("VC");
+    std::fs::remove_dir_all(&vc).unwrap();
+    if !make_directory_link(&vc, &outside) {
+        eprintln!("SKIP: cannot create a directory reparse point");
+        return;
+    }
+
+    let report = transaction::recover_pending(&fx.root).await.unwrap();
+    assert!(report.rolled_back.is_empty(), "{report:?}");
+    assert_eq!(report.needs_recovery, vec![tx_id.clone()], "{report:?}");
+    assert_eq!(
+        std::fs::read(&outside_file).unwrap(),
+        b"old-bytes",
+        "recovery wrote through the junction"
+    );
+    assert_eq!(
+        std::fs::read_dir(&outside).unwrap().count(),
+        outside_entries_before
+    );
+    assert!(tx_dir.join("needs-recovery.json").exists());
 }
 
 /// §3 R: the production finalize path injects the selected full version and
