@@ -420,6 +420,13 @@ reported explicitly by the test (`SKIP: ...`) and is not counted as coverage.
 - `tests/cache_gc_cli_tests.rs` was not rustfmt-clean at `HEAD` under the local
   rustfmt; the formatting-only normalization in the test commit restores
   `cargo fmt --check` green. No behavioral change.
+- The GitHub Actions `Test Action` matrix is pre-existing red on this branch
+  for the SDK 28000 payload set: a baseline run at `d00d488` (fork run
+  `47767217110`) fails `Action (sdk, x64 to x64)` and the `all` variants with
+  `msiexec` error 1603 for `Windows Desktop Extension SDK Contracts-x86_en-us.msi`,
+  while `Action (msvc, x64 to x64)` passes. The same failure appears on the
+  validated head and is therefore not attributable to this change. The SDK
+  MSI administrative extraction limitation is documented in §8.
 
 ## 10. Independent review checklist
 
