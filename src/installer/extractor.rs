@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
@@ -16,6 +16,7 @@ use super::path_safety::{
     oversized_archive_error, oversized_entry_error, unsafe_entry_error, PathOccupancy,
     SafeRelativePath, MAX_ARCHIVE_OUTPUT_BYTES, MAX_ENTRY_BYTES,
 };
+use super::secure_fs::SecureRoot;
 use crate::constants::{extraction as ext_const, progress as progress_const};
 use crate::error::{MsvcKitError, Result};
 
@@ -192,9 +193,16 @@ pub(crate) async fn extract_vsix_with_progress(
     let vsix_path = vsix_path.to_path_buf();
     let target_dir = target_dir.to_path_buf();
 
-    tokio::task::spawn_blocking(move || extract_vsix_sync(&vsix_path, &target_dir, show_progress))
-        .await
-        .map_err(|e| MsvcKitError::Other(format!("Task join error: {}", e)))??;
+    tokio::task::spawn_blocking(move || {
+        // The caller names the extraction root. Create it if needed, then
+        // anchor every write below it to a directory handle: a junction
+        // planted inside the tree cannot redirect extracted files.
+        std::fs::create_dir_all(&target_dir)?;
+        let anchor = SecureRoot::open(&target_dir)?;
+        extract_vsix_sync_into(&anchor, &vsix_path, show_progress)
+    })
+    .await
+    .map_err(|e| MsvcKitError::Other(format!("Task join error: {}", e)))??;
 
     Ok(())
 }
@@ -210,11 +218,12 @@ struct PlannedVsixEntry {
     safe: SafeRelativePath,
 }
 
-fn extract_vsix_sync(vsix_path: &Path, target_dir: &Path, show_progress: bool) -> Result<()> {
-    // G-6 (R7): the staging root itself must not be (or contain, at its
-    // immediate path) a reparse point — otherwise every write below would
-    // be redirected through it.
-    super::path_safety::check_no_reparse_within(target_dir, target_dir)?;
+/// Extract a VSIX file into an already-opened secure staging anchor.
+pub(crate) fn extract_vsix_sync_into(
+    anchor: &SecureRoot,
+    vsix_path: &Path,
+    show_progress: bool,
+) -> Result<()> {
     // Pass 1: resolve and validate every entry name, symlink mode and size
     // limit, detect file/directory conflicts, and hash each entry's content
     // before anything is written. A rejected archive therefore leaves the
@@ -324,13 +333,11 @@ fn extract_vsix_sync(vsix_path: &Path, target_dir: &Path, show_progress: bool) -
 
     // Pass 2: write using the same archive handle and validated indices.
     // Only entries that survived pass-1 deduplication remain, so every write
-    // is a first occurrence and nothing is overwritten.
+    // is a first occurrence and nothing is overwritten. Directories and files
+    // are created relative to the pinned staging handle, so a reparse point
+    // substituted under the staging root cannot redirect them.
     for safe in &planned_dirs {
-        let out_path = target_dir.join(safe.to_path_buf());
-        // G-6 (R7): refuse to create a directory through a pre-existing
-        // reparse point; otherwise create_dir_all would follow it.
-        super::path_safety::check_no_reparse_within(target_dir, &out_path)?;
-        std::fs::create_dir_all(&out_path)?;
+        anchor.ensure_dir(&safe.to_path_buf())?;
     }
 
     for planned in planned_files {
@@ -340,16 +347,7 @@ fn extract_vsix_sync(vsix_path: &Path, target_dir: &Path, show_progress: bool) -
             pb.set_message(planned.safe.display());
         }
 
-        let out_path = target_dir.join(planned.safe.to_path_buf());
-        // G-6 (R7): check the full out_path (not just its parent) so that a
-        // pre-existing symlink at the file path itself is rejected before
-        // File::create would follow it (TOCTOU hardening).
-        super::path_safety::check_no_reparse_within(target_dir, &out_path)?;
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let mut out_file = File::create(&out_path)?;
+        let mut out_file = anchor.create_file(&planned.safe.to_path_buf())?;
         let mut buffer = [0u8; ext_const::EXTRACT_BUFFER_SIZE];
         loop {
             let n = entry.read(&mut buffer)?;
@@ -361,6 +359,7 @@ fn extract_vsix_sync(vsix_path: &Path, target_dir: &Path, show_progress: bool) -
                 pb.inc(n as u64);
             }
         }
+        out_file.sync_all()?;
     }
 
     if let Some(pb) = pb {
@@ -537,9 +536,13 @@ pub(crate) async fn extract_cab_with_progress(
     let cab_path = cab_path.to_path_buf();
     let target_dir = target_dir.to_path_buf();
 
-    tokio::task::spawn_blocking(move || extract_cab_sync(&cab_path, &target_dir, show_progress))
-        .await
-        .map_err(|e| MsvcKitError::Other(format!("Task join error: {}", e)))??;
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&target_dir)?;
+        let anchor = SecureRoot::open(&target_dir)?;
+        extract_cab_sync_into(&anchor, &cab_path, show_progress)
+    })
+    .await
+    .map_err(|e| MsvcKitError::Other(format!("Task join error: {}", e)))??;
 
     Ok(())
 }
@@ -548,7 +551,12 @@ pub async fn extract_cab(cab_path: &Path, target_dir: &Path) -> Result<()> {
     extract_cab_with_progress(cab_path, target_dir, inner_progress_enabled()).await
 }
 
-fn extract_cab_sync(cab_path: &Path, target_dir: &Path, show_progress: bool) -> Result<()> {
+/// Extract a CAB file into an already-opened secure staging anchor.
+pub(crate) fn extract_cab_sync_into(
+    anchor: &SecureRoot,
+    cab_path: &Path,
+    show_progress: bool,
+) -> Result<()> {
     // Pass 1: resolve and validate every entry name and size limit before
     // anything is written, so a rejected archive leaves the target untouched.
     // The cab crate looks files up by name, so duplicate entry names cannot be
@@ -610,15 +618,6 @@ fn extract_cab_sync(cab_path: &Path, target_dir: &Path, show_progress: bool) -> 
 
     // Pass 2: extraction (cab crate requires re-opening for each file read).
     for (idx, (name, safe)) in planned.iter().enumerate() {
-        let out_path = target_dir.join(safe.to_path_buf());
-
-        // G-6 (R7): check the full out_path before File::create would follow
-        // a pre-existing reparse point at the file path itself (TOCTOU).
-        super::path_safety::check_no_reparse_within(target_dir, &out_path)?;
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
         if let Some(pb) = pb.as_ref() {
             pb.set_message(format!("{} ({}/{})", safe.display(), idx + 1, total_files));
         }
@@ -632,7 +631,7 @@ fn extract_cab_sync(cab_path: &Path, target_dir: &Path, show_progress: bool) -> 
             .read_file(name)
             .map_err(|e| MsvcKitError::Cab(format!("Failed to read file {}: {}", name, e)))?;
 
-        let mut out_file = File::create(&out_path)?;
+        let mut out_file = anchor.create_file(&safe.to_path_buf())?;
         let mut buffer = [0u8; ext_const::EXTRACT_BUFFER_SIZE];
         loop {
             let n = reader
@@ -643,6 +642,7 @@ fn extract_cab_sync(cab_path: &Path, target_dir: &Path, show_progress: bool) -> 
             }
             out_file.write_all(&buffer[..n])?;
         }
+        out_file.sync_all()?;
 
         if let Some(pb) = pb.as_ref() {
             pb.inc(1);

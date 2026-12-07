@@ -1520,6 +1520,7 @@ dependencies = [
  "redb",
  "reqwest",
  "rstest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

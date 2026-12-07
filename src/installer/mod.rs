@@ -12,6 +12,7 @@ pub mod plan;
 pub mod provider;
 pub mod pruning;
 pub mod resolver;
+pub(crate) mod secure_fs;
 pub mod transaction;
 
 pub use plan::{
@@ -34,6 +35,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::constants::{extraction as ext_const, progress as progress_const};
 use crate::error::Result;
 use crate::version::Architecture;
+use secure_fs::SecureRoot;
 
 pub use contracts::{InstalledFileEntry, InstalledManifest, INSTALLED_MANIFEST_SCHEMA};
 pub use extractor::{extract_cab, extract_msi, extract_vsix, get_extractor};
@@ -132,6 +134,37 @@ async fn extract_package_with_progress(
         "vsix" | "zip" => extract_vsix_with_progress(file, target_dir, show_progress).await,
         "msi" => extract_msi_with_progress(file, target_dir, show_progress).await,
         "cab" => extract_cab_with_progress(file, target_dir, show_progress).await,
+        _ => {
+            tracing::warn!("Unknown file type: {:?}, skipping extraction", file);
+            Ok(())
+        }
+    }
+}
+
+/// Extract a package into an already-opened secure staging anchor.
+///
+/// VSIX/ZIP and CAB extraction perform every write relative to the anchor's
+/// directory handle, so a reparse point substituted under the staging root
+/// cannot redirect extracted files. MSI administrative extraction is delegated
+/// to the Windows Installer engine, which writes by path; the staged tree is
+/// still enumerated and hashed through the secure root afterwards, so a
+/// misdirected extraction cannot reach the commit path (see the audit
+/// document's known limitations).
+async fn extract_package_secure(
+    anchor: &SecureRoot,
+    file: &Path,
+    show_progress: bool,
+) -> Result<()> {
+    let extension = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    match extension.as_str() {
+        "vsix" | "zip" => extractor::extract_vsix_sync_into(anchor, file, show_progress),
+        "cab" => extractor::extract_cab_sync_into(anchor, file, show_progress),
+        "msi" => extract_msi_with_progress(file, anchor.path(), show_progress).await,
         _ => {
             tracing::warn!("Unknown file type: {:?}, skipping extraction", file);
             Ok(())
