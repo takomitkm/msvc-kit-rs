@@ -30,8 +30,9 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, HANDLE, NTSTATUS, STATUS_FILE_IS_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION,
-    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, UNICODE_STRING,
+    CloseHandle, HANDLE, NTSTATUS, STATUS_ACCESS_DENIED, STATUS_FILE_IS_A_DIRECTORY,
+    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    STATUS_SHARING_VIOLATION, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileAttributeTagInfo, FileIdBothDirectoryInfo, FileIdInfo, FileStandardInfo,
@@ -72,8 +73,16 @@ fn nt_success(status: NTSTATUS) -> bool {
 }
 
 fn status_error(status: NTSTATUS, action: &str, path: &Path) -> MsvcKitError {
+    // Decode the statuses callers act on so diagnostics stay actionable; the
+    // numeric NTSTATUS is always included for everything else.
+    let detail = match status {
+        STATUS_SHARING_VIOLATION => " (sharing violation: another process is using the file)",
+        STATUS_ACCESS_DENIED => " (access denied)",
+        STATUS_FILE_IS_A_DIRECTORY => " (a directory is in the way)",
+        _ => "",
+    };
     MsvcKitError::Other(format!(
-        "{action} failed for {:?}: NTSTATUS 0x{:08X}",
+        "{action} failed for {:?}: NTSTATUS 0x{:08X}{detail}",
         path, status as u32
     ))
 }
@@ -582,10 +591,10 @@ pub(super) fn remove_entry(parent: &DirHandle, name: &OsString, path: &Path) -> 
         unsafe {
             CloseHandle(handle);
         }
-        return Err(MsvcKitError::Other(format!(
-            "Refusing to unlink directory {:?} as a file",
+        return Err(MsvcKitError::Io(std::io::Error::other(format!(
+            "refusing to unlink directory {:?} as a file",
             path
-        )));
+        ))));
     }
     let disposition =
         windows_sys::Wdk::Storage::FileSystem::FILE_DISPOSITION_INFORMATION { DeleteFile: true };
