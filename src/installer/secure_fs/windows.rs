@@ -590,14 +590,33 @@ pub(super) fn remove_entry(parent: &DirHandle, name: &OsString, path: &Path) -> 
 }
 
 pub(super) fn remove_dir(parent: &DirHandle, name: &OsString, path: &Path) -> Result<()> {
-    let Some(dir) = open_dir(parent, name, path)? else {
-        return Ok(());
-    };
+    // `FileDispositionInformation` requires DELETE access on the handle; a
+    // read-only directory handle would fail with STATUS_ACCESS_DENIED.
+    let (handle, status) = nt_create(
+        parent,
+        name,
+        DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE
+            | FILE_OPEN_REPARSE_POINT
+            | FILE_OPEN_FOR_BACKUP_INTENT
+            | FILE_SYNCHRONOUS_IO_NONALERT,
+    );
+    if !nt_success(status) {
+        if status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND {
+            return Ok(());
+        }
+        return Err(status_error(status, "removing directory", path));
+    }
+    let dir = DirHandle(handle);
+    if is_reparse(&tag_of(dir.0)?) {
+        return Err(reparse(path));
+    }
     let disposition =
         windows_sys::Wdk::Storage::FileSystem::FILE_DISPOSITION_INFORMATION { DeleteFile: true };
     let mut io_status = IO_STATUS_BLOCK::default();
-    // SAFETY: `dir.0` is a valid directory handle; the buffer matches the
-    // information class.
+    // SAFETY: `dir.0` is a valid directory handle opened with DELETE access;
+    // the buffer matches the information class.
     let status = unsafe {
         NtSetInformationFile(
             dir.0,
