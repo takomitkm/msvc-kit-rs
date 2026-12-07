@@ -202,6 +202,45 @@ pub(super) fn create_file(parent: &DirHandle, name: &OsString, path: &Path) -> R
     }
 }
 
+pub(super) fn create_file_replace(
+    parent: &DirHandle,
+    name: &OsString,
+    path: &Path,
+) -> Result<SecureFile> {
+    let flags = rustix::fs::OFlags::RDWR
+        | rustix::fs::OFlags::CREATE
+        | rustix::fs::OFlags::TRUNC
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC
+        | rustix::fs::OFlags::NONBLOCK;
+    match rustix::fs::openat(
+        parent.0.as_fd(),
+        name.as_os_str(),
+        flags,
+        rustix::fs::Mode::from_raw_mode(0o644),
+    ) {
+        Ok(fd) => {
+            let file = std::fs::File::from(fd);
+            let stat = rustix::fs::fstat(&file).map_err(plain)?;
+            if !rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() {
+                return Err(MsvcKitError::Other(format!(
+                    "Refusing to replace non-regular file at {:?}",
+                    path
+                )));
+            }
+            let id = stat_id(&stat);
+            Ok(SecureFile { file, id })
+        }
+        Err(error) if error == rustix::io::Errno::LOOP => Err(reparse(path)),
+        Err(error) if error == rustix::io::Errno::ISDIR => Err(MsvcKitError::Other(format!(
+            "Refusing to replace directory at {:?} with a file",
+            path
+        ))),
+        Err(error) if error == rustix::io::Errno::NOENT => Err(missing(path)),
+        Err(error) => Err(plain(error)),
+    }
+}
+
 pub(super) fn open_file_append(
     parent: &DirHandle,
     name: &OsString,

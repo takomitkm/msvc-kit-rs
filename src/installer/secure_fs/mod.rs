@@ -252,12 +252,16 @@ impl SecureRoot {
         }
     }
 
-    /// Create a new file (fails if the entry exists) and return its handle.
-    pub(crate) fn create_file(&self, relative: &Path) -> Result<SecureFile> {
+    /// Create or truncate a regular file and return its handle. A reparse
+    /// point at the final component is refused, never followed or truncated
+    /// through. Extraction needs this replace semantics because several
+    /// packages can contribute the same archive path (for example
+    /// `_rels/.rels`) to one staging root.
+    pub(crate) fn create_file_replacing(&self, relative: &Path) -> Result<SecureFile> {
         let parent = self
             .walk_parent(relative, true)?
             .ok_or_else(|| missing(relative))?;
-        imp::create_file(parent.handle(self), &parent.leaf, relative)
+        imp::create_file_replace(parent.handle(self), &parent.leaf, relative)
     }
 
     /// Copy `from` (root-relative, must be a regular file) to a newly created

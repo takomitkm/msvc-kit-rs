@@ -347,7 +347,11 @@ pub(crate) fn extract_vsix_sync_into(
             pb.set_message(planned.safe.display());
         }
 
-        let mut out_file = anchor.create_file(&planned.safe.to_path_buf())?;
+        // Several packages may contribute the same archive path (for example
+        // `_rels/.rels`) to one staging root, so extraction replaces an
+        // existing regular file. A reparse point is still refused, never
+        // followed or truncated through.
+        let mut out_file = anchor.create_file_replacing(&planned.safe.to_path_buf())?;
         let mut buffer = [0u8; ext_const::EXTRACT_BUFFER_SIZE];
         loop {
             let n = entry.read(&mut buffer)?;
@@ -631,7 +635,7 @@ pub(crate) fn extract_cab_sync_into(
             .read_file(name)
             .map_err(|e| MsvcKitError::Cab(format!("Failed to read file {}: {}", name, e)))?;
 
-        let mut out_file = anchor.create_file(&safe.to_path_buf())?;
+        let mut out_file = anchor.create_file_replacing(&safe.to_path_buf())?;
         let mut buffer = [0u8; ext_const::EXTRACT_BUFFER_SIZE];
         loop {
             let n = reader

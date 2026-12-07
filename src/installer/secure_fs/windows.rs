@@ -409,6 +409,23 @@ pub(super) fn create_file(parent: &DirHandle, name: &OsString, path: &Path) -> R
     into_secure_file(handle)
 }
 
+pub(super) fn create_file_replace(
+    parent: &DirHandle,
+    name: &OsString,
+    path: &Path,
+) -> Result<SecureFile> {
+    let handle = open_child_file(
+        parent,
+        name,
+        path,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+        windows_sys::Wdk::Storage::FileSystem::FILE_OVERWRITE_IF,
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT,
+    )?
+    .ok_or_else(|| missing(path))?;
+    into_secure_file(handle)
+}
+
 pub(super) fn open_file_append(
     parent: &DirHandle,
     name: &OsString,

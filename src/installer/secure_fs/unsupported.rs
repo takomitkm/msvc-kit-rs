@@ -45,6 +45,10 @@ pub(super) fn create_file(_: &DirHandle, _: &OsString, _: &Path) -> Result<Secur
     Err(unsupported())
 }
 
+pub(super) fn create_file_replace(_: &DirHandle, _: &OsString, _: &Path) -> Result<SecureFile> {
+    Err(unsupported())
+}
+
 pub(super) fn open_file_append(_: &DirHandle, _: &OsString, _: &Path) -> Result<SecureFile> {
     Err(unsupported())
 }
