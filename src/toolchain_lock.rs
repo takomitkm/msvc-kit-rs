@@ -58,6 +58,23 @@ fn root_locks(
 /// OS lock instead of deadlocking. Cross-process exclusion still holds because
 /// only the first acquisition locks the file.
 pub fn lock_installation(root: &Path) -> Result<RootLock> {
+    lock_installation_inner(root, None)
+}
+
+/// Like [`lock_installation`], but opens the lock file through an already
+/// anchored install-root handle so the lock file itself cannot be redirected
+/// outside `.msvc-kit` by a concurrent directory-entry substitution.
+pub(crate) fn lock_installation_secure(
+    root: &Path,
+    secure: &crate::installer::secure_fs::SecureRoot,
+) -> Result<RootLock> {
+    lock_installation_inner(root, Some(secure))
+}
+
+fn lock_installation_inner(
+    root: &Path,
+    secure: Option<&crate::installer::secure_fs::SecureRoot>,
+) -> Result<RootLock> {
     let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut guard = root_locks()
         .lock()
@@ -65,8 +82,14 @@ pub fn lock_installation(root: &Path) -> Result<RootLock> {
     match guard.get_mut(&key) {
         Some((count, _file)) => *count += 1,
         None => {
-            let file =
-                crate::storage::lock_file(&root.join(".msvc-kit").join("installation.lock"))?;
+            let file = match secure {
+                Some(secure) => {
+                    secure.open_lock_file(&Path::new(".msvc-kit").join("installation.lock"))?
+                }
+                None => {
+                    crate::storage::lock_file(&root.join(".msvc-kit").join("installation.lock"))?
+                }
+            };
             guard.insert(key.clone(), (1, file));
         }
     }

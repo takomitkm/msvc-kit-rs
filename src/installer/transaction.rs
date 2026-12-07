@@ -17,31 +17,23 @@
 //!   persists a `needs_recovery` state that refuses new transactions until
 //!   `recover_pending` resolves it (idempotently).
 //!
-//! # Residual TOCTOU risk (documented, not eliminated)
+//! # Filesystem security
 //!
-//! Every mutation re-validates the target path immediately before the write
-//! (`current_hash` → `prepare_target` → `check_no_reparse_within`), which
-//! catches a path swap that happens between the pre-pass and that final
-//! validation. It does **not** close the last check-to-use window: a
-//! directory in the target chain can still be replaced with a reparse point
-//! (junction/symlink) after the final validation returns and before
-//! `std::fs::copy`/`std::fs::rename` executes. All of these operations are
-//! path-based; `std::fs` offers no handle-relative (`openat`-style,
-//! `FILE_FLAG_OPEN_REPARSE_POINT` + `NtCreateFile` with a root directory
-//! handle) primitive that would bind validation and mutation to the same
-//! directory object. Closing that window therefore requires a platform
-//! specific handle-based rewrite and is out of scope here.
+//! Every mutation in this module is performed through the crate-private
+//! `secure_fs` layer,
+//! which anchors operations to an open handle for the installation root and
+//! resolves each path component relative to an opened directory handle
+//! without following symlinks, junctions, or other reparse points. The
+//! mutation itself (create, rename, unlink) is applied relative to the pinned
+//! parent handle, so a directory entry swapped after validation cannot
+//! redirect it outside the root. This replaces the previous design, which
+//! validated a path and then called path-based `std::fs` operations and had a
+//! residual check-to-use window between them.
 //!
-//! The window is pinned by deterministic tests
-//! (`toctou_*_final_window_is_documented_residual_risk` in
-//! `tests/transaction_tests.rs`), which inject the swap **after** the final
-//! validation via [`FaultPoint::AfterInstallCheck`] /
-//! [`FaultPoint::AfterBackupCheck`] and assert the write follows the swapped
-//! path. Do not describe the repeated checks as "closing" TOCTOU: they
-//! narrow the window, they do not eliminate it.
+//! See `docs/SECURE-FILESYSTEM-AUDIT.md` for the threat model, the guarantee
+//! boundaries, and the platform implementations.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -53,10 +45,9 @@ use super::contracts::{
     ManifestSelection, OwnershipEntry, OwnershipIndexDocument, TransactionState,
     INSTALLED_MANIFEST_SCHEMA, OWNERSHIP_INDEX_SCHEMA, TRANSACTION_JOURNAL_SCHEMA,
 };
+use super::secure_fs::{EntryKind, SecureRoot};
 use crate::downloader::hash::compute_file_hash;
 use crate::error::{MsvcKitError, Result};
-use crate::installer::path_safety::{ensure_safe_directory, real_dir_or_file};
-use crate::storage::atomic_write;
 /// Process-wide set of roots with a live `Transaction`. A second transaction
 /// for the same root in the same process is refused as busy instead of
 /// interleaving with (or recovering) the first. Cross-process exclusion is
@@ -86,15 +77,16 @@ pub enum FaultPoint {
     AfterBackup,
     BeforeInstall,
     AfterInstall,
-    /// Fires after the final pre-write validation of a file install and
-    /// immediately before `std::fs::copy`. This is the residual
-    /// check-to-use window: a path swap injected here is *not* re-validated
-    /// and the copy follows it (see the module docs).
+    /// Fires after the destination parent directory handle has been pinned
+    /// and immediately before the file is created. A directory entry swapped
+    /// here is *not* followed: the create is applied relative to the pinned
+    /// parent handle, so the mutation cannot escape the root. Tests use this
+    /// to prove the race-resistant primitive rather than a repeated check.
     AfterInstallCheck,
-    /// Fires after the final pre-rename validation (including the backup-path
-    /// reparse guard) and immediately before `std::fs::rename` in the
-    /// replace path. Same residual check-to-use window as
-    /// [`FaultPoint::AfterInstallCheck`].
+    /// Fires after the source and destination directory handles have been
+    /// pinned (and the source digest re-verified through its handle) and
+    /// immediately before the rename in the replace path. Same handle-anchored
+    /// guarantee as [`FaultPoint::AfterInstallCheck`].
     AfterBackupCheck,
     BeforeOwnershipWrite,
     BeforeInstalledManifestWrite,
@@ -288,18 +280,8 @@ pub(crate) fn msvc_kit_dir(root: &Path) -> PathBuf {
     root.join(".msvc-kit")
 }
 
-pub(crate) fn transactions_dir(root: &Path) -> PathBuf {
-    msvc_kit_dir(root).join(TRANSACTIONS_DIR)
-}
-
 pub fn ownership_path(root: &Path) -> PathBuf {
     msvc_kit_dir(root).join(OWNERSHIP_FILE)
-}
-
-fn installed_manifest_path(root: &Path, tx_id: &str) -> PathBuf {
-    msvc_kit_dir(root)
-        .join(INSTALLED_MANIFESTS_DIR)
-        .join(format!("{tx_id}.json"))
 }
 
 /// Encode a package ID into a safe single directory name (no separators,
@@ -368,6 +350,16 @@ fn official_digest_for(payload: &Path, digests: &HashMap<PathBuf, String>) -> Op
         .map(|(_, digest)| digest.clone())
 }
 
+/// Open the install root as a secure anchor. Returns `None` when the root
+/// does not exist yet (there is nothing a transaction could own there).
+fn open_existing_root(root: &Path) -> Result<Option<SecureRoot>> {
+    match std::fs::symlink_metadata(root) {
+        Ok(_) => Ok(Some(SecureRoot::open(root)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Drop one install's ownership claims after a manifest-driven uninstall.
 ///
 /// Paths whose owner list becomes empty are removed from the index, so the
@@ -375,38 +367,33 @@ fn official_digest_for(payload: &Path, digests: &HashMap<PathBuf, String>) -> Op
 /// other selections keep their remaining owners. Errors are propagated: an
 /// uninstall that cannot update the registry must not report success.
 pub(crate) fn drop_owner_entries(root: &Path, install_id: &str) -> Result<()> {
-    let path = ownership_path(root);
-    super::path_safety::check_no_reparse_within(root, &path)?;
-    let Some(_meta) = real_dir_or_file(&path)? else {
+    let Some(secure) = open_existing_root(root)? else {
         return Ok(());
     };
-    let mut document = load_ownership(root)?;
+    let path = Path::new(".msvc-kit").join(OWNERSHIP_FILE);
+    if secure.classify(&path)?.is_none() {
+        return Ok(());
+    }
+    let mut document = load_ownership_secure(&secure)?;
     for entry in &mut document.entries {
         entry.owners.retain(|owner| owner != install_id);
     }
     document.entries.retain(|entry| !entry.owners.is_empty());
     let bytes = serde_json::to_vec_pretty(&document)?;
-    atomic_write(&path, &bytes)
+    secure.write_file_atomic(&path, &bytes)
 }
 
-/// Load the ownership index, or an empty one when the root predates it.
-fn load_ownership(root: &Path) -> Result<OwnershipIndexDocument> {
-    let path = ownership_path(root);
-    super::path_safety::check_no_reparse_within(root, &path)?;
-    let Some(meta) = real_dir_or_file(&path)? else {
-        return Ok(OwnershipIndexDocument {
+/// Load the ownership index through the secure root, or an empty one when the
+/// root predates it.
+fn load_ownership_secure(secure: &SecureRoot) -> Result<OwnershipIndexDocument> {
+    let path = Path::new(".msvc-kit").join(OWNERSHIP_FILE);
+    match secure.read_file(&path)? {
+        None => Ok(OwnershipIndexDocument {
             schema: OWNERSHIP_INDEX_SCHEMA.to_string(),
             entries: Vec::new(),
-        });
-    };
-    if !meta.is_file() {
-        return Err(MsvcKitError::Other(format!(
-            "Ownership index path is not a file: {:?}",
-            path
-        )));
+        }),
+        Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
     }
-    let document: OwnershipIndexDocument = serde_json::from_slice(&std::fs::read(&path)?)?;
-    Ok(document)
 }
 
 /// Legacy installation evidence, built only from *verifiable* credentials.
@@ -427,7 +414,7 @@ struct LegacyOwnership {
 /// Validate a legacy receipt's schema and fields without trusting its file
 /// name or path. Both schema versions written by historical msvc-kit releases
 /// are accepted; only a fully parsed, consistent record counts.
-fn valid_legacy_receipt(path: &Path) -> Result<bool> {
+fn valid_legacy_receipt_secure(secure: &SecureRoot, relative: &Path) -> Result<bool> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct LegacyReceipt {
@@ -447,13 +434,9 @@ fn valid_legacy_receipt(path: &Path) -> Result<bool> {
         payloads: Vec<crate::toolchain_lock::LockedPayload>,
     }
 
-    let Some(meta) = real_dir_or_file(path)? else {
+    let Some(bytes) = secure.read_file(relative)? else {
         return Ok(false);
     };
-    if !meta.is_file() {
-        return Ok(false);
-    }
-    let bytes = std::fs::read(path)?;
     let Ok(receipt) = serde_json::from_slice::<LegacyReceipt>(&bytes) else {
         return Ok(false);
     };
@@ -467,7 +450,7 @@ fn valid_legacy_receipt(path: &Path) -> Result<bool> {
 /// Validate a v2 extraction marker: name shape plus schema and source digest
 /// inside the file. v1 markers ("&lt;name&gt;-&lt;16hex&gt;.done") never validate, exactly
 /// using the same source fingerprint that legacy v2 markers used.
-fn valid_legacy_marker(path: &Path) -> Result<bool> {
+fn valid_legacy_marker_secure(secure: &SecureRoot, relative: &Path) -> Result<bool> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct LegacyMarker {
@@ -477,20 +460,16 @@ fn valid_legacy_marker(path: &Path) -> Result<bool> {
         source_name: String,
     }
 
-    if !path
+    if !relative
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.contains("-v2-") && name.ends_with(".done"))
     {
         return Ok(false);
     }
-    let Some(meta) = real_dir_or_file(path)? else {
+    let Some(bytes) = secure.read_file(relative)? else {
         return Ok(false);
     };
-    if !meta.is_file() {
-        return Ok(false);
-    }
-    let bytes = std::fs::read(path)?;
     let Ok(marker) = serde_json::from_slice::<LegacyMarker>(&bytes) else {
         return Ok(false);
     };
@@ -498,27 +477,25 @@ fn valid_legacy_marker(path: &Path) -> Result<bool> {
 }
 
 /// Detect legacy msvc-kit management without following links or swallowing
-/// errors. Every credential directory is checked component-by-component; a
-/// reparse point, an unexpected metadata error, or a malformed credential is
-/// never treated as ownership evidence.
-fn detect_legacy_ownership(root: &Path) -> Result<LegacyOwnership> {
-    super::path_safety::check_no_reparse_within(root, root)?;
+/// errors. Every credential directory is opened as a real directory through
+/// the secure root; a reparse point, an unexpected metadata error, or a
+/// malformed credential is never treated as ownership evidence.
+fn detect_legacy_ownership(secure: &SecureRoot) -> Result<LegacyOwnership> {
     let mut ownership = LegacyOwnership::default();
 
-    let receipts = msvc_kit_dir(root).join("receipts");
-    super::path_safety::check_no_reparse_within(root, &receipts)?;
-    if let Some(meta) = real_dir_or_file(&receipts)? {
-        if !meta.is_dir() {
+    let receipts = Path::new(".msvc-kit").join("receipts");
+    if let Some(kind) = secure.classify(&receipts)? {
+        if kind != EntryKind::Dir {
             return Err(MsvcKitError::Other(format!(
                 "Legacy receipts path is not a directory: {:?}",
                 receipts
             )));
         }
-        for entry in std::fs::read_dir(&receipts)? {
-            let entry = entry?;
-            let path = entry.path();
-            super::path_safety::check_no_reparse_within(root, &path)?;
-            if valid_legacy_receipt(&path)? {
+        for (name, kind) in secure.list_dir(&receipts)? {
+            if kind != EntryKind::File {
+                continue;
+            }
+            if valid_legacy_receipt_secure(secure, &receipts.join(&name))? {
                 ownership.valid_evidence = true;
                 break;
             }
@@ -529,20 +506,19 @@ fn detect_legacy_ownership(root: &Path) -> Result<LegacyOwnership> {
         return Ok(ownership);
     }
 
-    let markers = root.join(".msvc-kit-extracted");
-    super::path_safety::check_no_reparse_within(root, &markers)?;
-    if let Some(meta) = real_dir_or_file(&markers)? {
-        if !meta.is_dir() {
+    let markers = PathBuf::from(".msvc-kit-extracted");
+    if let Some(kind) = secure.classify(&markers)? {
+        if kind != EntryKind::Dir {
             return Err(MsvcKitError::Other(format!(
                 "Legacy extraction-marker path is not a directory: {:?}",
                 markers
             )));
         }
-        for entry in std::fs::read_dir(&markers)? {
-            let entry = entry?;
-            let path = entry.path();
-            super::path_safety::check_no_reparse_within(root, &path)?;
-            if valid_legacy_marker(&path)? {
+        for (name, kind) in secure.list_dir(&markers)? {
+            if kind != EntryKind::File {
+                continue;
+            }
+            if valid_legacy_marker_secure(secure, &markers.join(&name))? {
                 ownership.valid_evidence = true;
                 break;
             }
@@ -559,8 +535,15 @@ pub struct Transaction {
     tx_id: String,
     tx_dir: PathBuf,
     packages_dir: PathBuf,
-    backup_dir: PathBuf,
     journal_path: PathBuf,
+    /// Handle-anchored view of the install root. Every mutation goes through
+    /// this anchor; a validated relative path is never converted back into an
+    /// unprotected absolute path before the operation.
+    secure: SecureRoot,
+    /// `.msvc-kit/transactions/<tx-id>` relative to the install root.
+    tx_relative: PathBuf,
+    /// `.msvc-kit/transactions/<tx-id>/journal.jsonl` relative to the root.
+    journal_relative: PathBuf,
     seq: u64,
     state: TransactionState,
     faults: FaultHook,
@@ -599,42 +582,51 @@ impl Transaction {
     /// This acquires the install root lock itself; `recover_pending` must have
     /// been run (this constructor re-checks for `needs_recovery` markers).
     pub fn begin(root: &Path, plan_id: &str, faults: FaultHook) -> Result<Self> {
-        // P1: establish a verified directory chain before *any* read or
-        // write. A junction/symlink at `.msvc-kit` or `transactions` would
-        // otherwise redirect journal creation outside the install root. This
-        // must run before the lock file (under `.msvc-kit`) is created.
-        let ms_kit = ensure_safe_directory(root, Path::new(".msvc-kit"))?;
-        let tx_root = ensure_safe_directory(&ms_kit, Path::new(TRANSACTIONS_DIR))?;
+        // The install root is created on first use (matching the historical
+        // behavior where the installation lock file's create_dir_all created
+        // it). The root path itself is the caller's trust anchor; everything
+        // below it is created through the secure handle.
+        match std::fs::symlink_metadata(root) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(root)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        // Open the install root as the trust anchor and create the control
+        // directory through it. A junction/symlink at `.msvc-kit` or
+        // `transactions` is refused by the component walk, and the lock file
+        // below is created relative to the pinned handle.
+        let secure = SecureRoot::open(root)?;
+        let ms_kit_relative = Path::new(".msvc-kit").to_path_buf();
+        secure.ensure_dir(&ms_kit_relative)?;
+        let transactions_relative = ms_kit_relative.join(TRANSACTIONS_DIR);
+        secure.ensure_dir(&transactions_relative)?;
         // Unified lock protocol: hold the per-root installation lock for the
         // whole transaction so concurrent installers, bundle, clean and
-        // recovery cannot interleave. The control directory is already proven
-        // to be a real directory, so the lock file cannot escape the root.
-        let root_lock = crate::toolchain_lock::lock_installation(root)?;
+        // recovery cannot interleave. The lock file is opened through the
+        // secure root, so it cannot be redirected outside the control
+        // directory.
+        let root_lock = crate::toolchain_lock::lock_installation_secure(root, &secure)?;
         // Refuse to start when any transaction is in needs-recovery. Entries
-        // are checked with symlink_metadata and never followed; an entry that
-        // is not a real directory is an unsafe workspace and refused.
-        for entry in std::fs::read_dir(&tx_root)? {
-            let entry = entry?;
-            let entry_path = entry.path();
-            super::path_safety::check_no_reparse_within(root, &entry_path)?;
-            let meta = real_dir_or_file(&entry_path)?.ok_or_else(|| {
-                MsvcKitError::Other(format!(
-                    "Transaction entry vanished during begin: {:?}",
-                    entry_path
-                ))
-            })?;
-            if !meta.is_dir() {
+        // are opened through the secure root, so an entry that is a reparse
+        // point or not a real directory is refused.
+        for (name, kind) in secure.list_dir(&transactions_relative)? {
+            let entry_relative = transactions_relative.join(&name);
+            if kind == EntryKind::Reparse {
+                return Err(super::secure_fs::reparse(&entry_relative));
+            }
+            if kind != EntryKind::Dir {
                 return Err(MsvcKitError::Other(format!(
                     "Refusing non-directory entry in transactions: {:?}",
-                    entry_path
+                    entry_relative
                 )));
             }
-            let marker = entry_path.join(NEEDS_RECOVERY_FILE);
-            super::path_safety::check_no_reparse_within(root, &marker)?;
-            if real_dir_or_file(&marker)?.is_some() {
+            let marker = entry_relative.join(NEEDS_RECOVERY_FILE);
+            if secure.classify(&marker)?.is_some() {
                 return Err(MsvcKitError::Other(format!(
                     "Transaction {} is in needs_recovery; re-running install                      auto-recovers it",
-                    entry.file_name().to_string_lossy()
+                    name.to_string_lossy()
                 )));
             }
         }
@@ -656,14 +648,14 @@ impl Transaction {
             &sha256_hex(format!("{plan_id}|{}", std::process::id()).as_bytes())[..12],
             nonce
         );
-        let tx_relative = Path::new(TRANSACTIONS_DIR).join(&tx_id);
-        let tx_dir = tx_root.join(&tx_id);
+        let tx_relative = transactions_relative.join(&tx_id);
         // Exclusive creation: never reuse or overwrite an existing tx dir.
-        super::path_safety::check_no_reparse_within(root, &tx_dir)?;
-        std::fs::create_dir(&tx_dir)?;
-        let tx_dir = ensure_safe_directory(&ms_kit, &tx_relative)?;
-        let packages_dir = ensure_safe_directory(&tx_dir, Path::new("packages"))?;
-        let backup_dir = ensure_safe_directory(&tx_dir, Path::new("backup"))?;
+        secure.create_dir(&tx_relative)?;
+        secure.ensure_dir(&tx_relative.join("packages"))?;
+        secure.ensure_dir(&tx_relative.join("backup"))?;
+        let journal_relative = tx_relative.join(JOURNAL_FILE);
+        let tx_dir = root.join(&tx_relative);
+        let packages_dir = tx_dir.join("packages");
         let journal_path = tx_dir.join(JOURNAL_FILE);
         faults.hit(FaultPoint::AfterWorkspaceCreated)?;
 
@@ -688,8 +680,10 @@ impl Transaction {
             tx_id: tx_id.clone(),
             tx_dir,
             packages_dir,
-            backup_dir,
             journal_path,
+            secure,
+            tx_relative,
+            journal_relative,
             seq: 0,
             state: TransactionState::Created,
             faults,
@@ -731,58 +725,23 @@ impl Transaction {
 
     /// Re-check the full boundary immediately before a write and create any
     /// missing parent directories one level at a time. This narrows the
-    /// pre-pass/write TOCTOU gap: a junction planted before this check is
-    /// refused rather than silently written through. It does not close the
-    /// final check-to-use window — see the module-level "Residual TOCTOU
-    /// risk" section.
-    fn prepare_target(&self, target: &Path) -> Result<()> {
-        super::path_safety::check_no_reparse_within(&self.root, target)?;
-        if let Some(parent) = target.parent() {
-            let relative = parent.strip_prefix(&self.root).map_err(|_| {
-                MsvcKitError::Other(format!("Target outside install root: {:?}", target))
-            })?;
-            if !relative.as_os_str().is_empty() {
-                ensure_safe_directory(&self.root, relative)?;
-            }
-        }
-        // Final check after creation: the target itself must still be safe.
-        super::path_safety::check_no_reparse_within(&self.root, target)?;
-        match real_dir_or_file(target)? {
-            Some(meta) if meta.is_dir() => Err(MsvcKitError::Other(format!(
-                "Refusing to write file over a directory at {:?}",
-                target
-            ))),
-            _ => Ok(()),
-        }
-    }
-
-    /// Verify a classification recorded in the pre-pass is still true right
-    /// before the mutation. Returns the current hash (None = absent).
+    /// Verify a classification recorded in the pre-pass is still true, using
+    /// the handle-anchored reader (a reparse point on the path is refused, a
+    /// substituted file is detected by its digest). Returns the current hash
+    /// (None = absent).
     async fn current_hash(
         &self,
-        target: &Path,
+        relative: &Path,
         expected_prepass: Option<&str>,
     ) -> Result<Option<String>> {
-        self.prepare_target(target)?;
-        let current = match real_dir_or_file(target)? {
-            Some(meta) => {
-                if !meta.is_file() {
-                    return Err(MsvcKitError::Other(format!(
-                        "Target is no longer a regular file: {:?}",
-                        target
-                    )));
-                }
-                Some(compute_file_hash(target).await?)
-            }
-            None => None,
-        };
+        let current = self.secure.hash_file(relative)?;
         match (current.as_deref(), expected_prepass) {
             (None, None) => {}
             (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {}
             _ => {
                 return Err(MsvcKitError::Other(format!(
                     "Target changed between pre-check and write: {:?}",
-                    target
+                    relative
                 )))
             }
         }
@@ -792,12 +751,7 @@ impl Transaction {
     fn append_line(&mut self, line: &JournalLine) -> Result<()> {
         let mut bytes = serde_json::to_vec(line)?;
         bytes.push(b'\n');
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.journal_path)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
+        self.secure.append_file(&self.journal_relative, &bytes)?;
         if line.line_type == "event" {
             if let (Some(sequence), Some(kind)) = (&line.sequence, &line.kind) {
                 self.seq = *sequence;
@@ -899,14 +853,12 @@ impl Transaction {
         classify: impl Fn(&Path) -> bool,
     ) -> Result<StagedPackage> {
         let dir_name = safe_package_dir_name(package_id);
-        let package_dir = ensure_safe_directory(
-            &self.root,
-            &Path::new(".msvc-kit")
-                .join(TRANSACTIONS_DIR)
-                .join(&self.tx_id)
-                .join("packages")
-                .join(&dir_name),
-        )?;
+        let package_relative = self.tx_relative.join("packages").join(&dir_name);
+        self.secure.ensure_dir(&package_relative)?;
+        // Anchor extraction to the package directory handle, reached from the
+        // install-root handle. A junction planted at `packages` or above is
+        // refused instead of receiving extracted files.
+        let package_anchor = self.secure.subdir(&package_relative)?;
 
         let mut files = Vec::new();
         let skipped_via_marker = false;
@@ -957,9 +909,9 @@ impl Transaction {
                 sha256: payload_sha256,
                 size: payload_size,
             });
-            super::extract_package_with_progress(
+            super::extract_package_secure(
+                &package_anchor,
                 &payload.clone(),
-                &package_dir,
                 super::inner_progress_enabled(),
             )
             .await?;
@@ -974,7 +926,13 @@ impl Transaction {
         // `skipped_via_marker` was a package-level boolean that dropped ALL
         // staged files when ANY payload had a valid marker.
         if extracted_any {
-            collect_files(&package_dir, &package_dir, &mut files)?;
+            for (relative, size, sha256) in self.secure.collect_files(&package_relative)? {
+                files.push(StagedFile {
+                    relative,
+                    size,
+                    sha256,
+                });
+            }
         }
 
         self.faults.hit(FaultPoint::AfterPackageStaged)?;
@@ -1001,7 +959,7 @@ impl Transaction {
             return Ok(Vec::new());
         }
         let staged_dir_name = safe_package_dir_name(&staged.package_id);
-        let package_dir = self.packages_dir.join(staged_dir_name);
+        let package_relative = self.tx_relative.join("packages").join(&staged_dir_name);
         let staged_for_plan: Vec<(PathBuf, String, u64, String)> = staged
             .files
             .iter()
@@ -1020,7 +978,9 @@ impl Transaction {
         }
         let mut executed = Vec::new();
         for action in actions {
-            pruning::remove_staged_file(&package_dir, &action)?;
+            let file_relative = package_relative.join(&action.relative);
+            self.secure.remove_file(&file_relative)?;
+            self.remove_empty_staging_parents(&package_relative, &action.relative)?;
             self.append_event(
                 JournalEventKind::FileRemoved,
                 &format!("{} ({})", action.relative.to_string_lossy(), action.rule_id),
@@ -1034,6 +994,27 @@ impl Transaction {
             .collect();
         staged.files.retain(|file| !pruned.contains(&file.relative));
         Ok(executed)
+    }
+
+    /// Best-effort removal of directories left empty by pruning, walking from
+    /// the deepest parent up to the package staging root. Each level is checked
+    /// and removed through the secure root.
+    fn remove_empty_staging_parents(&self, base: &Path, relative: &Path) -> Result<()> {
+        let mut current = relative.parent();
+        while let Some(parent) = current {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            let directory = base.join(parent);
+            match self.secure.list_dir(&directory) {
+                Ok(entries) if entries.is_empty() => {
+                    let _ = self.secure.remove_empty_dir(&directory);
+                }
+                _ => break,
+            }
+            current = parent.parent();
+        }
+        Ok(())
     }
 
     /// Merge staged packages into one deterministic file list, rejecting
@@ -1099,16 +1080,9 @@ impl Transaction {
     /// backup/replace semantics, then write ownership and the installed
     /// manifest.
     pub async fn commit(&mut self, merged: &MergedTree) -> Result<CommittedInstall> {
-        // P1: refuse to commit anywhere that would resolve writes through a
-        // symlink/junction. The install root itself must not be a reparse
-        // point, and every target path is checked so a junction planted under
-        // the root (e.g. `install/VC -> D:/outside`) cannot redirect a write
-        // outside the install boundary. Checked up front, before any mutation.
-        super::path_safety::check_no_reparse_within(&self.root, &self.root)?;
-
         // ---- Pre-pass: classify every file before touching the root. ----
-        let mut ownership = load_ownership(&self.root)?;
-        let legacy = detect_legacy_ownership(&self.root)?;
+        let mut ownership = load_ownership_secure(&self.secure)?;
+        let legacy = detect_legacy_ownership(&self.secure)?;
         let legacy_managed = legacy.valid_evidence;
         let ownership_lookup: HashMap<String, OwnershipEntry> = ownership
             .entries
@@ -1120,7 +1094,6 @@ impl Transaction {
             Create,
             Skip,
             ReplaceOwned {
-                backup_path: PathBuf,
                 /// Exact backup file name (within the tx backup dir) for the
                 /// replaced file; recorded in the journal so recovery restores
                 /// the precise file even when two paths share a suffix (P1).
@@ -1141,32 +1114,29 @@ impl Transaction {
                 .to_string_lossy()
                 .replace('\\', "/")
                 .to_lowercase();
-            let target = self.root.join(&file.relative);
 
-            // P1: a symlink/junction anywhere along the target path would
-            // redirect the write outside the install boundary.
-            super::path_safety::check_no_reparse_within(&self.root, &target)?;
-
-            // P1: classify by metadata that cannot follow links, and fail
-            // closed. `Path::is_file`/`Path::exists` swallow metadata errors
-            // and *follow* symlinks; neither is acceptable here. If the
-            // target is unreadable we must NOT treat it as absent (that would
-            // let an unknown existing file be overwritten later).
-            let existing_hash = match std::fs::symlink_metadata(&target) {
-                Ok(meta) => {
-                    if meta.is_dir() || meta.file_type().is_symlink() {
-                        // A directory or symlink stands where the file should
-                        // be: refuse rather than fight it.
-                        conflicts.push(format!(
-                            "{}: a non-file object already occupies the target path",
-                            key
-                        ));
-                        continue;
-                    }
-                    Some(compute_file_hash(&target).await?)
+            // Classify through the secure root: a reparse point anywhere on
+            // the path is refused, and the digest is read through a handle so
+            // the classification cannot be redirected by a path swap.
+            let existing_hash = match self.secure.classify(&file.relative)? {
+                Some(EntryKind::Dir) | Some(EntryKind::Reparse) => {
+                    // A directory or symlink stands where the file should be:
+                    // refuse rather than fight it.
+                    conflicts.push(format!(
+                        "{}: a non-file object already occupies the target path",
+                        key
+                    ));
+                    continue;
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
+                Some(EntryKind::File) => {
+                    Some(self.secure.hash_file(&file.relative)?.ok_or_else(|| {
+                        MsvcKitError::Other(format!(
+                            "Target vanished during the pre-pass: {:?}",
+                            file.relative
+                        ))
+                    })?)
+                }
+                None => None,
             };
 
             let planned = match existing_hash {
@@ -1189,10 +1159,8 @@ impl Transaction {
                             .is_some_and(|paths| paths.contains(&key));
                     if owned {
                         let backup_name = backup_file_name(&key);
-                        let backup_path = self.backup_dir.join(&backup_name);
                         replaced += 1;
                         Planned::ReplaceOwned {
-                            backup_path,
                             backup_file_name: backup_name,
                             old_hash: hash.clone(),
                         }
@@ -1238,25 +1206,34 @@ impl Transaction {
                 .replace('\\', "/")
                 .to_lowercase();
             let journal_path = file.relative.to_string_lossy().replace('\\', "/");
-            let target = self.root.join(&file.relative);
+            let staging_relative = file.staging_path.strip_prefix(&self.root).map_err(|_| {
+                MsvcKitError::Other(format!(
+                    "Staged file outside install root: {:?}",
+                    file.staging_path
+                ))
+            })?;
             match planned {
                 Planned::Create => {
-                    // TOCTOU: re-validate absence and the directory chain
-                    // immediately before writing (both before the journal
-                    // event and again after the fault hook).
-                    self.current_hash(&target, None).await?;
+                    // Re-verify absence and the directory chain through the
+                    // secure root before journaling the decision.
+                    self.current_hash(&file.relative, None).await?;
                     self.append_event(
                         JournalEventKind::WillInstall,
                         &journal_path,
                         Some(file.sha256.clone()),
                     )?;
                     self.faults.hit(FaultPoint::BeforeInstall)?;
-                    self.current_hash(&target, None).await?;
-                    // Residual check-to-use window: nothing re-validates the
-                    // path between this point and the copy (module docs).
-                    self.faults.hit(FaultPoint::AfterInstallCheck)?;
-                    std::fs::copy(&file.staging_path, &target)?;
-                    let installed = compute_file_hash(&target).await?;
+                    self.current_hash(&file.relative, None).await?;
+                    // AfterInstallCheck fires inside the secure copy: the
+                    // destination parent handle is already pinned, so the
+                    // create cannot be redirected by the injected swap.
+                    let faults = self.faults.clone();
+                    let hook = move || faults.hit(FaultPoint::AfterInstallCheck);
+                    let (installed, object) = self.secure.copy_file_hooked(
+                        staging_relative,
+                        &file.relative,
+                        Some(&hook),
+                    )?;
                     if !installed.eq_ignore_ascii_case(&file.sha256) {
                         return Err(MsvcKitError::HashMismatch {
                             file: key.clone(),
@@ -1264,6 +1241,10 @@ impl Transaction {
                             actual: installed,
                         });
                     }
+                    // The write is anchored, but the transaction must not
+                    // record success unless the path still resolves to the
+                    // object it wrote.
+                    self.secure.verify_visible(&file.relative, object)?;
                     self.faults.hit(FaultPoint::AfterInstall)?;
                     self.append_event(
                         JournalEventKind::InstallDone,
@@ -1284,7 +1265,8 @@ impl Transaction {
                 }
                 Planned::Skip => {
                     // Bytes already correct: re-verify before recording ownership.
-                    self.current_hash(&target, Some(&file.sha256)).await?;
+                    self.current_hash(&file.relative, Some(file.sha256.as_str()))
+                        .await?;
                     // record ownership only.
                     self.ownership_added.insert(
                         key.clone(),
@@ -1297,15 +1279,14 @@ impl Transaction {
                     );
                 }
                 Planned::ReplaceOwned {
-                    backup_path,
                     backup_file_name,
                     old_hash,
                 } => {
-                    // P1: never back up / write through a reparse point along
-                    // the backup path either. Re-check the target's pre-pass
-                    // digest immediately before the backup rename.
-                    super::path_safety::check_no_reparse_within(&self.root, backup_path)?;
-                    self.current_hash(&target, Some(old_hash)).await?;
+                    let backup_relative = self.tx_relative.join("backup").join(backup_file_name);
+                    // Re-check the target's pre-pass digest through a handle
+                    // immediately before the backup rename.
+                    self.current_hash(&file.relative, Some(old_hash.as_str()))
+                        .await?;
                     self.append_event_with_backup(
                         JournalEventKind::WillBackup,
                         &journal_path,
@@ -1313,24 +1294,19 @@ impl Transaction {
                         Some(backup_file_name.clone()),
                     )?;
                     self.faults.hit(FaultPoint::BeforeBackup)?;
-                    self.current_hash(&target, Some(old_hash)).await?;
-                    if let Some(parent) = backup_path.parent() {
-                        ensure_safe_directory(
-                            &self.root,
-                            parent.strip_prefix(&self.root).map_err(|_| {
-                                MsvcKitError::Other(format!(
-                                    "Backup outside install root: {:?}",
-                                    backup_path
-                                ))
-                            })?,
-                        )?;
-                    }
-                    super::path_safety::check_no_reparse_within(&self.root, &target)?;
-                    // Residual check-to-use window: nothing re-validates the
-                    // target chain between this point and the rename
-                    // (module docs).
-                    self.faults.hit(FaultPoint::AfterBackupCheck)?;
-                    std::fs::rename(&target, backup_path)?;
+                    self.current_hash(&file.relative, Some(old_hash.as_str()))
+                        .await?;
+                    // AfterBackupCheck fires inside the secure rename: both
+                    // the source parent and the backup directory handles are
+                    // already pinned, so the rename cannot be redirected.
+                    let faults = self.faults.clone();
+                    let hook = move || faults.hit(FaultPoint::AfterBackupCheck);
+                    self.secure.rename_verified_hooked(
+                        &file.relative,
+                        &backup_relative,
+                        Some(old_hash.as_str()),
+                        Some(&hook),
+                    )?;
                     self.faults.hit(FaultPoint::AfterBackup)?;
                     self.append_event_with_backup(
                         JournalEventKind::BackupDone,
@@ -1344,13 +1320,16 @@ impl Transaction {
                         Some(file.sha256.clone()),
                     )?;
                     self.faults.hit(FaultPoint::BeforeInstall)?;
-                    // The rename removed the original: re-confirm absence and
-                    // a clean directory chain before installing new bytes.
-                    self.current_hash(&target, None).await?;
-                    // Residual check-to-use window (module docs).
-                    self.faults.hit(FaultPoint::AfterInstallCheck)?;
-                    std::fs::copy(&file.staging_path, &target)?;
-                    let installed = compute_file_hash(&target).await?;
+                    // The rename removed the original: re-confirm absence
+                    // through the secure root before installing new bytes.
+                    self.current_hash(&file.relative, None).await?;
+                    let faults = self.faults.clone();
+                    let hook = move || faults.hit(FaultPoint::AfterInstallCheck);
+                    let (installed, object) = self.secure.copy_file_hooked(
+                        staging_relative,
+                        &file.relative,
+                        Some(&hook),
+                    )?;
                     if !installed.eq_ignore_ascii_case(&file.sha256) {
                         return Err(MsvcKitError::HashMismatch {
                             file: key.clone(),
@@ -1358,6 +1337,7 @@ impl Transaction {
                             actual: installed,
                         });
                     }
+                    self.secure.verify_visible(&file.relative, object)?;
                     self.faults.hit(FaultPoint::AfterInstall)?;
                     self.append_event(
                         JournalEventKind::InstallDone,
@@ -1381,27 +1361,19 @@ impl Transaction {
         // ---- Ownership index merge (atomic), with its own backup for
         // rollback. ----
         self.faults.hit(FaultPoint::BeforeOwnershipWrite)?;
-        let ownership_target = ownership_path(&self.root);
+        let ownership_relative = Path::new(".msvc-kit").join(OWNERSHIP_FILE);
         let ownership_backup_name = backup_file_name(OWNERSHIP_FILE);
-        let ownership_backup = self.backup_dir.join(&ownership_backup_name);
-        // P1: never back up through a reparse point on the metadata path either.
-        super::path_safety::check_no_reparse_within(&self.root, &ownership_backup)?;
-        super::path_safety::check_no_reparse_within(&self.root, &ownership_target)?;
-        ensure_safe_directory(&self.root, Path::new(".msvc-kit"))?;
+        let ownership_backup_relative =
+            self.tx_relative.join("backup").join(&ownership_backup_name);
         // Journal the metadata transition: a None hash means "did not exist
         // before this transaction" so rollback removes the file; a digest
         // means "existed" and rollback restores the backup bytes.
-        let prior_ownership_hash = match real_dir_or_file(&ownership_target)? {
-            Some(meta) if meta.is_file() => {
-                let hash = compute_file_hash(&ownership_target).await?;
-                std::fs::copy(&ownership_target, &ownership_backup)?;
+        let prior_ownership_hash = match self.secure.read_file(&ownership_relative)? {
+            Some(bytes) => {
+                let hash = sha256_hex(&bytes);
+                self.secure
+                    .write_file_atomic(&ownership_backup_relative, &bytes)?;
                 Some(hash)
-            }
-            Some(_) => {
-                return Err(MsvcKitError::Other(format!(
-                    "Ownership index is not a regular file: {:?}",
-                    ownership_target
-                )))
             }
             None => None,
         };
@@ -1438,7 +1410,8 @@ impl Transaction {
             .entries
             .sort_by(|left, right| left.path.cmp(&right.path));
         let ownership_bytes = serde_json::to_vec_pretty(&ownership)?;
-        atomic_write(&ownership_path(&self.root), &ownership_bytes)?;
+        self.secure
+            .write_file_atomic(&ownership_relative, &ownership_bytes)?;
 
         // ---- Installed manifest (atomic). ----
         self.faults.hit(FaultPoint::BeforeInstalledManifestWrite)?;
@@ -1463,14 +1436,11 @@ impl Transaction {
             payloads: self.payload_refs.clone(),
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-        ensure_safe_directory(
-            &self.root,
-            &Path::new(".msvc-kit").join(INSTALLED_MANIFESTS_DIR),
-        )?;
-        atomic_write(
-            &installed_manifest_path(&self.root, &self.tx_id),
-            &manifest_bytes,
-        )?;
+        let manifests_relative = Path::new(".msvc-kit").join(INSTALLED_MANIFESTS_DIR);
+        self.secure.ensure_dir(&manifests_relative)?;
+        let manifest_relative = manifests_relative.join(format!("{}.json", self.tx_id));
+        self.secure
+            .write_file_atomic(&manifest_relative, &manifest_bytes)?;
 
         // ---- Committed marker. ----
         self.faults.hit(FaultPoint::BeforeCommittedMarker)?;
@@ -1481,8 +1451,10 @@ impl Transaction {
         // after a clean commit. Leaving the staging tree behind would grow
         // the root on every update and could leak into a published bundle.
         self.faults.hit(FaultPoint::BeforeCleanup)?;
-        let _ = std::fs::remove_dir_all(&self.backup_dir);
-        let _ = std::fs::remove_dir_all(&self.packages_dir);
+        let _ = self.secure.remove_dir_all(&self.tx_relative.join("backup"));
+        let _ = self
+            .secure
+            .remove_dir_all(&self.tx_relative.join("packages"));
 
         // The commit is durable; this transaction will not touch the root
         // again, so release the same-process writer slot now.
@@ -1534,31 +1506,29 @@ impl Transaction {
         }
     }
 
-    /// P1 (v3): rollback and recovery can run in a later process, long after
-    /// the crash, so the install root may have changed in the meantime.
-    /// Re-validate the transaction workspace before reading or mutating
-    /// anything (mirrors the guard `commit` applies before it writes).
+    /// Rollback and recovery can run in a later process, long after the crash,
+    /// so the install root may have changed in the meantime. Re-validate the
+    /// transaction workspace through the secure root before reading or
+    /// mutating anything.
     fn check_workspace_safety(&self) -> Result<()> {
-        for path in [&self.tx_dir, &self.journal_path, &self.backup_dir] {
-            super::path_safety::check_no_reparse_within(&self.root, path)?;
-        }
+        self.secure.classify(&self.tx_relative)?;
+        self.secure.classify(&self.journal_relative)?;
+        self.secure.classify(&self.tx_relative.join("backup"))?;
         Ok(())
     }
 
-    /// P1 (v3): resolve a backup file and refuse it when the resolved path
-    /// (or any directory leading to it) is a reparse point.
-    fn resolve_backup_checked(&self, key: &str, precise: Option<&str>) -> Result<PathBuf> {
-        let backup = resolve_backup(&self.backup_dir, key, precise)?;
-        super::path_safety::check_no_reparse_within(&self.root, &backup)?;
-        Ok(backup)
+    /// Resolve a backup file through the secure root. A reparse point at the
+    /// resolved path is refused.
+    fn resolve_backup_relative(&self, key: &str, precise: Option<&str>) -> Result<PathBuf> {
+        resolve_backup_relative(&self.secure, &self.tx_relative.join("backup"), key, precise)
     }
 
     async fn rollback_inner(&mut self) -> Result<()> {
-        // P1 (v3): never read the journal or restore files through a reparse
-        // point planted under the install root after the crash.
+        // Never read the journal or restore files through a reparse point
+        // planted under the install root after the crash.
         self.check_workspace_safety()?;
 
-        let events = read_journal_events(&self.journal_path)?;
+        let events = read_journal_events_secure(&self.secure, &self.journal_relative)?;
 
         // Group events per path (chronological). For each path, the journal
         // tells us whether the original bytes were backed up (WillBackup/
@@ -1602,16 +1572,11 @@ impl Transaction {
 
         for (path, plan) in per_path {
             let is_metadata = path == OWNERSHIP_FILE;
-            let target = if is_metadata {
-                ownership_path(&self.root)
+            let target_relative = if is_metadata {
+                Path::new(".msvc-kit").join(OWNERSHIP_FILE)
             } else {
-                self.root.join(&path)
+                PathBuf::from(&path)
             };
-            // P1 (v3): every path the journal asks recovery to touch must
-            // resolve inside the install root without crossing a reparse
-            // point. Checked immediately before the operation, matching the
-            // guard commit() applies before it starts writing.
-            super::path_safety::check_no_reparse_within(&self.root, &target)?;
 
             if is_metadata {
                 // Ownership index: a None old hash means the index did not
@@ -1619,19 +1584,21 @@ impl Transaction {
                 // holds the previous index bytes.
                 match (&plan.old_hash, plan.backup_done) {
                     (None, _) => {
-                        // P2 (v3): NotFound is the desired end state; any
-                        // other failure means the original "no index" state
-                        // was not restored and must fail closed.
-                        match std::fs::remove_file(&target) {
-                            Ok(()) => {}
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(error) => return Err(error.into()),
-                        }
+                        // NotFound is the desired end state; any other failure
+                        // means the original "no index" state was not restored
+                        // and must fail closed.
+                        self.secure.remove_file(&target_relative)?;
                     }
                     (Some(_), true) => {
                         let backup =
-                            self.resolve_backup_checked(&path, plan.backup_name.as_deref())?;
-                        std::fs::copy(&backup, &target)?;
+                            self.resolve_backup_relative(&path, plan.backup_name.as_deref())?;
+                        let bytes = self.secure.read_file(&backup)?.ok_or_else(|| {
+                            MsvcKitError::Other(format!(
+                                "Missing ownership backup for rollback: {:?}",
+                                backup
+                            ))
+                        })?;
+                        self.secure.write_file_atomic(&target_relative, &bytes)?;
                     }
                     (Some(_), false) => {}
                 }
@@ -1641,27 +1608,26 @@ impl Transaction {
             match (&plan.old_hash, &plan.new_hash) {
                 // Created: remove it only if it still matches our bytes.
                 (None, Some(new_hash)) => {
-                    // P2 (v3): a hash read failure is NOT proof that the file
-                    // is absent or foreign. Propagate it (and any metadata
-                    // error other than NotFound) so the transaction stays in
+                    // A hash read failure is NOT proof that the file is absent
+                    // or foreign; propagate it so the transaction stays in
                     // needs_recovery instead of being recorded as a clean
                     // rollback with an unverified file left behind.
-                    let target_missing = match std::fs::symlink_metadata(&target) {
-                        Ok(meta) if meta.is_dir() || meta.file_type().is_symlink() => {
-                            return Err(rollback_conflict(
-                                &path,
-                                "the path is no longer a regular file installed by this transaction",
-                            ));
-                        }
-                        Ok(_) => false,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                        Err(error) => return Err(error.into()),
+                    let target_missing = match self.secure.classify(&target_relative)? {
+                        None => true,
+                        Some(EntryKind::File) => false,
+                        Some(_) => return Err(rollback_conflict(
+                            &path,
+                            "the path is no longer a regular file installed by this transaction",
+                        )),
                     };
                     if target_missing {
                         // Already absent: the desired end state.
                         continue;
                     }
-                    let actual = compute_file_hash(&target).await?;
+                    let actual = self
+                        .secure
+                        .hash_file(&target_relative)?
+                        .ok_or_else(|| rollback_conflict(&path, "the installed file vanished"))?;
                     if !actual.eq_ignore_ascii_case(new_hash) {
                         // Someone modified the file after the failure. It is
                         // no longer ours to delete, and the original "absent"
@@ -1676,40 +1642,39 @@ impl Transaction {
                             ),
                         ));
                     }
-                    match std::fs::remove_file(&target) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                    self.secure.remove_file(&target_relative)?;
                 }
                 // Replaced: restore the backup. If the target no longer
                 // matches our installed digest, a third party wrote to the
                 // path after the failure; refuse to guess and let the caller
                 // mark the transaction needs_recovery.
                 (Some(_), Some(new_hash)) => {
-                    let backup = self.resolve_backup_checked(&path, plan.backup_name.as_deref())?;
-                    let target_missing = match std::fs::symlink_metadata(&target) {
-                        Ok(meta) if meta.is_dir() || meta.file_type().is_symlink() => {
+                    let backup =
+                        self.resolve_backup_relative(&path, plan.backup_name.as_deref())?;
+                    let target_missing = match self.secure.classify(&target_relative)? {
+                        None => true,
+                        Some(EntryKind::File) => false,
+                        Some(_) => {
                             return Err(rollback_conflict(
                                 &path,
                                 "the target path is no longer a regular file",
-                            ));
+                            ))
                         }
-                        Ok(_) => false,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                        Err(error) => return Err(error.into()),
                     };
                     if target_missing {
-                        std::fs::rename(&backup, &target)?;
+                        self.secure.rename_verified(&backup, &target_relative)?;
                     } else {
-                        let actual = compute_file_hash(&target).await?;
+                        let actual = self
+                            .secure
+                            .hash_file(&target_relative)?
+                            .ok_or_else(|| rollback_conflict(&path, "the target vanished"))?;
                         if actual.eq_ignore_ascii_case(plan.old_hash.as_deref().unwrap_or_default())
                         {
                             // Already restored by a previous replay: this is
                             // the desired end state. Drop any leftover backup
                             // so repeated recovery converges instead of
                             // demanding the new hash again.
-                            let _ = std::fs::remove_file(&backup);
+                            let _ = self.secure.remove_file(&backup);
                             continue;
                         }
                         if !actual.eq_ignore_ascii_case(new_hash) {
@@ -1721,8 +1686,14 @@ impl Transaction {
                                 ),
                             ));
                         }
-                        std::fs::copy(&backup, &target)?;
-                        std::fs::remove_file(&backup)?;
+                        let bytes = self.secure.read_file(&backup)?.ok_or_else(|| {
+                            MsvcKitError::Other(format!(
+                                "Missing transaction backup for rollback: {:?}",
+                                backup
+                            ))
+                        })?;
+                        self.secure.write_file_atomic(&target_relative, &bytes)?;
+                        self.secure.remove_file(&backup)?;
                     }
                 }
                 // Backup intent without an install event: the rename either
@@ -1730,23 +1701,25 @@ impl Transaction {
                 // completed with its BackupDone event lost (target is absent
                 // and the backup must be restored).
                 (Some(old_hash), None) => {
-                    let target_missing = match std::fs::symlink_metadata(&target) {
-                        Ok(meta) if meta.is_dir() || meta.file_type().is_symlink() => {
+                    let target_missing = match self.secure.classify(&target_relative)? {
+                        None => true,
+                        Some(EntryKind::File) => false,
+                        Some(_) => {
                             return Err(rollback_conflict(
                                 &path,
                                 "the target path is no longer a regular file",
-                            ));
+                            ))
                         }
-                        Ok(_) => false,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-                        Err(error) => return Err(error.into()),
                     };
                     if target_missing {
                         let backup =
-                            self.resolve_backup_checked(&path, plan.backup_name.as_deref())?;
-                        std::fs::rename(&backup, &target)?;
+                            self.resolve_backup_relative(&path, plan.backup_name.as_deref())?;
+                        self.secure.rename_verified(&backup, &target_relative)?;
                     } else {
-                        let actual = compute_file_hash(&target).await?;
+                        let actual = self
+                            .secure
+                            .hash_file(&target_relative)?
+                            .ok_or_else(|| rollback_conflict(&path, "the target vanished"))?;
                         if !actual.eq_ignore_ascii_case(old_hash) {
                             return Err(rollback_conflict(
                                 &path,
@@ -1763,21 +1736,15 @@ impl Transaction {
         }
 
         // The installed manifest of a rolled-back transaction is void.
-        let manifest = installed_manifest_path(&self.root, &self.tx_id);
-        super::path_safety::check_no_reparse_within(&self.root, &manifest)?;
-        match std::fs::remove_file(&manifest) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        let manifest_relative = Path::new(".msvc-kit")
+            .join(INSTALLED_MANIFESTS_DIR)
+            .join(format!("{}.json", self.tx_id));
+        self.secure.remove_file(&manifest_relative)?;
         Ok(())
     }
 
     fn mark_needs_recovery(&mut self, reason: &str) -> Result<()> {
-        let marker_path = self.tx_dir.join(NEEDS_RECOVERY_FILE);
-        // P1 (v3): never write the recovery marker through a reparse point
-        // planted in the transaction workspace.
-        super::path_safety::check_no_reparse_within(&self.root, &marker_path)?;
+        let marker_relative = self.tx_relative.join(NEEDS_RECOVERY_FILE);
         let marker = serde_json::json!({
             "schema": TRANSACTION_JOURNAL_SCHEMA,
             "transaction_id": self.tx_id,
@@ -1785,7 +1752,10 @@ impl Transaction {
             "reason": reason,
             "recorded_at": chrono::Utc::now(),
         });
-        atomic_write(&marker_path, serde_json::to_vec_pretty(&marker)?.as_slice())
+        self.secure.write_file_atomic(
+            &marker_relative,
+            serde_json::to_vec_pretty(&marker)?.as_slice(),
+        )
     }
 }
 
@@ -1823,8 +1793,30 @@ fn state_for_event(kind: JournalEventKind) -> TransactionState {
 }
 
 fn read_journal_events(journal: &Path) -> Result<Vec<JournalEvent>> {
-    let mut events = Vec::new();
     let content = std::fs::read_to_string(journal)?;
+    parse_journal_events(&content)
+}
+
+/// Read a journal through the secure root (never following a reparse point on
+/// the journal path).
+fn read_journal_events_secure(
+    secure: &SecureRoot,
+    journal_relative: &Path,
+) -> Result<Vec<JournalEvent>> {
+    let bytes = secure
+        .read_file(journal_relative)?
+        .ok_or_else(|| missing_journal(journal_relative))?;
+    let content = String::from_utf8(bytes)
+        .map_err(|error| MsvcKitError::Other(format!("Journal is not valid UTF-8: {error}")))?;
+    parse_journal_events(&content)
+}
+
+fn missing_journal(path: &Path) -> MsvcKitError {
+    MsvcKitError::Other(format!("Transaction journal is missing: {:?}", path))
+}
+
+fn parse_journal_events(content: &str) -> Result<Vec<JournalEvent>> {
+    let mut events = Vec::new();
     for line in content.lines() {
         if line.trim().is_empty() {
             continue;
@@ -1852,39 +1844,45 @@ fn read_journal_events(journal: &Path) -> Result<Vec<JournalEvent>> {
 }
 
 /// Resolve the backup file for `key` (a root-relative install path) within a
-/// transaction's backup dir.
+/// transaction's backup dir, through the secure root.
 ///
 /// When the journal recorded an exact backup name (`precise`), that name is
 /// used directly — two distinct paths that sanitize to the same suffix (P1:
 /// `a/b` vs `a__b`) therefore always recover the correct file. When no name
 /// was recorded (a pre-fix journal from an in-flight transaction), fall back
 /// to the legacy suffix scan so recovery stays possible.
-fn resolve_backup(backup_dir: &Path, key: &str, precise: Option<&str>) -> Result<PathBuf> {
+fn resolve_backup_relative(
+    secure: &SecureRoot,
+    backup_dir: &Path,
+    key: &str,
+    precise: Option<&str>,
+) -> Result<PathBuf> {
     if let Some(name) = precise {
         let candidate = backup_dir.join(name);
-        if real_dir_or_file(&candidate)?.is_some() {
+        if secure.classify(&candidate)?.is_some() {
             return Ok(candidate);
         }
     }
-    find_backup(backup_dir, key)
+    find_backup_relative(secure, backup_dir, key)
 }
 
 /// Legacy backup lookup: suffix-match `key` against backup file names. Kept
 /// for journals written before the precise backup-name field existed; it is
 /// ambiguous when two paths collapse onto one suffix, which is why new
-/// journals carry an exact name and callers use [`resolve_backup`].
-fn find_backup(backup_dir: &Path, key: &str) -> Result<PathBuf> {
+/// journals carry an exact name and callers use [`resolve_backup_relative`].
+fn find_backup_relative(secure: &SecureRoot, backup_dir: &Path, key: &str) -> Result<PathBuf> {
     let suffix = format!(
         "__{}",
         key.replace("/", "__")
             .replace(std::path::MAIN_SEPARATOR_STR, "__")
     );
     let mut best: Option<PathBuf> = None;
-    for entry in std::fs::read_dir(backup_dir)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(&suffix) {
-            best = Some(entry.path());
+    for (name, kind) in secure.list_dir(backup_dir)? {
+        if kind != EntryKind::File {
+            continue;
+        }
+        if name.to_string_lossy().ends_with(&suffix) {
+            best = Some(backup_dir.join(&name));
         }
     }
     best.ok_or_else(|| {
@@ -1893,43 +1891,6 @@ fn find_backup(backup_dir: &Path, key: &str) -> Result<PathBuf> {
             backup_dir.display()
         ))
     })
-}
-
-fn collect_files(base: &Path, dir: &Path, out: &mut Vec<StagedFile>) -> Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_files(base, &path, out)?;
-        } else if path.is_file() {
-            let relative = path
-                .strip_prefix(base)
-                .map_err(|error| MsvcKitError::Other(error.to_string()))?
-                .to_path_buf();
-            let size = entry.metadata()?.len();
-            let sha256 = compute_file_hash_sync(&path)?;
-            out.push(StagedFile {
-                relative,
-                size,
-                sha256,
-            });
-        }
-    }
-    Ok(())
-}
-
-fn compute_file_hash_sync(path: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 256 * 1024];
-    loop {
-        let n = std::io::Read::read(&mut file, &mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Resolve any unfinished transactions under `root` (idempotent).
@@ -1942,58 +1903,52 @@ fn compute_file_hash_sync(path: &Path) -> Result<String> {
 /// - Needs-recovery transactions: reported, never touched (until their
 ///   marker is removed by an explicit user decision).
 pub async fn recover_pending(root: &Path) -> Result<RecoveryReport> {
+    let mut report = RecoveryReport::default();
+    // A root that does not exist yet has nothing to recover.
+    let Some(secure) = open_existing_root(root)? else {
+        return Ok(report);
+    };
     // Serialize recovery with installers on the same root. This is a
     // separate short-lived acquisition; callers must not hold a Transaction
     // for the same root while calling this.
-    let _root_lock = crate::toolchain_lock::lock_installation(root)?;
-    let mut report = RecoveryReport::default();
-    let tx_root = transactions_dir(root);
-    let Some(tx_root_meta) = real_dir_or_file(&tx_root)? else {
-        return Ok(report);
-    };
-    if !tx_root_meta.is_dir() {
-        return Err(MsvcKitError::Other(format!(
-            "Transactions path is not a directory: {:?}",
-            tx_root
-        )));
-    }
-    // P1 (v3): the transaction workspace is part of the install boundary;
-    // refuse to enumerate or clean it when a reparse point (a junction
-    // planted after the crash) redirects it elsewhere.
-    super::path_safety::check_no_reparse_within(root, &tx_root)?;
-    for entry in std::fs::read_dir(&tx_root)? {
-        let entry = entry?;
-        let tx_dir = entry.path();
-        let tx_id = entry.file_name().to_string_lossy().into_owned();
-        super::path_safety::check_no_reparse_within(root, &tx_dir)?;
-        let Some(tx_meta) = real_dir_or_file(&tx_dir)? else {
+    let _root_lock = crate::toolchain_lock::lock_installation_secure(root, &secure)?;
+    let transactions_relative = Path::new(".msvc-kit").join(TRANSACTIONS_DIR);
+    let entries = match secure.classify(&transactions_relative)? {
+        None => return Ok(report),
+        Some(EntryKind::Dir) => secure.list_dir(&transactions_relative)?,
+        Some(_) => {
             return Err(MsvcKitError::Other(format!(
-                "Transaction entry vanished during recovery: {:?}",
-                tx_dir
-            )));
-        };
-        if !tx_meta.is_dir() {
+                "Transactions path is not a directory: {:?}",
+                transactions_relative
+            )))
+        }
+    };
+    for (name, kind) in entries {
+        let tx_id = name.to_string_lossy().into_owned();
+        let tx_relative = transactions_relative.join(&name);
+        // The transaction workspace is part of the install boundary; refuse
+        // to enumerate or clean an entry that is not a real directory (a
+        // junction planted after the crash).
+        if kind != EntryKind::Dir {
             return Err(MsvcKitError::Other(format!(
                 "Refusing non-directory transaction entry: {:?}",
-                tx_dir
+                tx_relative
             )));
         }
         report.transactions_examined += 1;
-        let journal = tx_dir.join(JOURNAL_FILE);
-        super::path_safety::check_no_reparse_within(root, &journal)?;
-        let marker = tx_dir.join(NEEDS_RECOVERY_FILE);
-        super::path_safety::check_no_reparse_within(root, &marker)?;
-        if real_dir_or_file(&marker)?.is_some() {
+        let journal_relative = tx_relative.join(JOURNAL_FILE);
+        let marker_relative = tx_relative.join(NEEDS_RECOVERY_FILE);
+        if secure.classify(&marker_relative)?.is_some() {
             report.needs_recovery.push(tx_id);
             continue;
         }
-        if real_dir_or_file(&journal)?.is_none() {
+        if secure.classify(&journal_relative)?.is_none() {
             // No journal: nothing was decided; safe to clean staging.
-            let _ = std::fs::remove_dir_all(&tx_dir);
+            let _ = secure.remove_dir_all(&tx_relative);
             report.cleaned_staging.push(tx_id);
             continue;
         }
-        let events = read_journal_events(&journal)?;
+        let events = read_journal_events_secure(&secure, &journal_relative)?;
         let committed = events
             .iter()
             .any(|event| event.kind == JournalEventKind::Committed);
@@ -2012,36 +1967,38 @@ pub async fn recover_pending(root: &Path) -> Result<RecoveryReport> {
 
         if committed {
             // Only the backup directory may be cleaned.
-            let backup = tx_dir.join("backup");
-            // P1 (v3): cleaning a committed transaction must not traverse a
-            // reparse point either.
-            super::path_safety::check_no_reparse_within(root, &backup)?;
-            if real_dir_or_file(&backup)?.is_some_and(|meta| meta.is_dir()) {
-                let _ = std::fs::remove_dir_all(&backup);
+            let backup_relative = tx_relative.join("backup");
+            if secure.classify(&backup_relative)? == Some(EntryKind::Dir) {
+                let _ = secure.remove_dir_all(&backup_relative);
             }
             report.cleaned_backups.push(tx_id);
             continue;
         }
         if rolled_back {
             // Already rolled back: clean staging.
-            let _ = std::fs::remove_dir_all(&tx_dir);
+            let _ = secure.remove_dir_all(&tx_relative);
             report.cleaned_staging.push(tx_id);
             continue;
         }
         if !executed {
             // Nothing reached the root: staging-only cleanup.
-            let _ = std::fs::remove_dir_all(&tx_dir);
+            let _ = secure.remove_dir_all(&tx_relative);
             report.cleaned_staging.push(tx_id);
             continue;
         }
-        // Actions reached the root: roll back via the journal.
+        // Actions reached the root: roll back via the journal. Each
+        // transaction gets its own handle anchored at the same root.
+        let tx_secure = SecureRoot::open(root)?;
+        let tx_dir = root.join(&tx_relative);
         let mut tx = Transaction {
             root: root.to_path_buf(),
             tx_id: tx_id.clone(),
             tx_dir: tx_dir.clone(),
             packages_dir: tx_dir.join("packages"),
-            backup_dir: tx_dir.join("backup"),
-            journal_path: journal,
+            journal_path: tx_dir.join(JOURNAL_FILE),
+            secure: tx_secure,
+            tx_relative: tx_relative.clone(),
+            journal_relative: journal_relative.clone(),
             seq: events.last().map(|event| event.sequence).unwrap_or(0),
             state: TransactionState::Committing,
             faults: FaultHook::none(),
@@ -2054,12 +2011,12 @@ pub async fn recover_pending(root: &Path) -> Result<RecoveryReport> {
         };
         match tx.rollback_inner().await {
             Ok(()) => {
-                // P2 (v3): only report a clean rollback once the journal
-                // records it; otherwise leave the transaction for the next
-                // recovery run (with its data intact).
+                // Only report a clean rollback once the journal records it;
+                // otherwise leave the transaction for the next recovery run
+                // (with its data intact).
                 match tx.append_event(JournalEventKind::RolledBack, "recovery", None) {
                     Ok(()) => {
-                        let _ = std::fs::remove_dir_all(&tx_dir);
+                        let _ = tx.secure.remove_dir_all(&tx_relative);
                         report.rolled_back.push(tx_id);
                     }
                     Err(error) => {
