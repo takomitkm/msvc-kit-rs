@@ -414,12 +414,33 @@ pub(super) fn create_file_replace(
     name: &OsString,
     path: &Path,
 ) -> Result<SecureFile> {
+    // `FILE_OVERWRITE_IF` combined with `FILE_OPEN_REPARSE_POINT` can still
+    // resolve through an existing file symlink on some Windows versions. Open
+    // the existing entry as itself first (the tag check in `open_child_file`
+    // refuses a reparse point), then truncate the opened handle. When the
+    // entry does not exist, create it with FILE_CREATE, which fails closed if
+    // anything appears in between.
+    let existing = open_child_file(
+        parent,
+        name,
+        path,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+        FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT,
+    )?;
+    if let Some(handle) = existing {
+        let mut file = into_secure_file(handle)?;
+        file.file.set_len(0)?;
+        use std::io::{Seek as _, SeekFrom};
+        file.file.seek(SeekFrom::Start(0))?;
+        return Ok(file);
+    }
     let handle = open_child_file(
         parent,
         name,
         path,
         FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
-        windows_sys::Wdk::Storage::FileSystem::FILE_OVERWRITE_IF,
+        FILE_CREATE,
         FILE_NON_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT,
     )?
     .ok_or_else(|| missing(path))?;
