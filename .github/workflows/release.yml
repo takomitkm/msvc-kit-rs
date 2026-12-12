@@ -216,15 +216,11 @@ jobs:
           if ((Get-Item $pdb).Length -le 0) { throw "Release PDB is empty: $pdb" }
 
           # Fail the release if the PDB does not match the EXE or is a stub.
-          # The checker writes its verdict to stderr; under pwsh 7 with
-          # $ErrorActionPreference='Stop' that would be escalated into a
-          # confusing native-stderr exception, so capture the exit code
-          # explicitly instead.
-          $oldEap = $ErrorActionPreference
-          $ErrorActionPreference = 'Continue'
-          python scripts/symbols_check.py --exe $exe --pdb $pdb --json "$env:RUNNER_TEMP/symbols-report.json" 2>&1
+          # The checker writes its verdict to stderr; leave stderr inherited
+          # (no `2>&1` pipe) so pwsh 7 does not turn those lines into terminating
+          # ErrorRecords, and assert the exit code explicitly instead.
+          python scripts/symbols_check.py --exe $exe --pdb $pdb --json "$env:RUNNER_TEMP/symbols-report.json"
           $symbolsExit = $LASTEXITCODE
-          $ErrorActionPreference = $oldEap
           if ($symbolsExit -ne 0) {
             throw "Detached PDB verification failed (symbols_check exit $symbolsExit); refusing to publish Release artifacts"
           }

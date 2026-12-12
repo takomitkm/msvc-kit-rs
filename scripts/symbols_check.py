@@ -374,7 +374,7 @@ def main(argv=None):
               f"function_symbols={diag.get('function_symbols')}")
     except Exception as e:  # noqa: BLE001
         tpi_records = None
-        print(f"ERROR: cannot read PDB TPI stream: {e}", file=sys.stderr)
+        print(f"ERROR: cannot read PDB TPI stream: {e}")
 
     if tpi_records is not None and tpi_records < args.min_tpi_records:
         return _fail(report, args.json, "pdb_stub",
@@ -412,7 +412,11 @@ def _self_test():
 
 
 def _fail(report, json_path, verdict, message, code):
-    print(f"\nFAIL[{verdict}]: {message}", file=sys.stderr)
+    # Print to STDOUT, not stderr: GitHub's pwsh steps run with
+    # $ErrorActionPreference='Stop', where native stderr can be escalated into
+    # a terminating ErrorRecord before the caller can check $LASTEXITCODE.
+    # The non-zero exit code remains the authoritative failure signal.
+    print(f"\nFAIL[{verdict}]: {message}")
     report["verdict"] = verdict
     report["message"] = message
     _write(json_path, report)
