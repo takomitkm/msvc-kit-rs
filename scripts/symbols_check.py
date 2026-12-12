@@ -614,10 +614,14 @@ def _safe_pdb_basename(recorded_path):
     path = recorded_path.strip()
     if "\x00" in path or any(ord(c) < 0x20 for c in path):
         raise ValueError("RSDS PDB filename contains control characters")
+    normalized = path.replace("/", "\\")
+    components = [part for part in normalized.split("\\") if part]
+    if not components or any(part in (".", "..") for part in components):
+        raise ValueError("RSDS PDB path contains an invalid or traversal component")
     if ':' in path or '\\' in path or '/' in path:
         # Accept directory components from the compiler's recorded absolute path,
         # but normalize with Windows semantics and keep only the final name.
-        path = ntpath.basename(path.replace("/", "\\"))
+        path = ntpath.basename(normalized)
     if not path or path in (".", ".."):
         raise ValueError("RSDS PDB filename has no basename")
     if any(ord(c) < 0x20 or c in '<>:"|?*' for c in path):
