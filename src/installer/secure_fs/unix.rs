@@ -104,6 +104,22 @@ pub(super) fn create_dir(parent: &DirHandle, name: &OsString, path: &Path) -> Re
     }
 }
 
+pub(super) fn create_dir_private(parent: &DirHandle, name: &OsString, path: &Path) -> Result<()> {
+    match rustix::fs::mkdirat(
+        parent.0.as_fd(),
+        name.as_os_str(),
+        rustix::fs::Mode::from_raw_mode(0o700),
+    ) {
+        Ok(()) => Ok(()),
+        Err(error) if error == rustix::io::Errno::EXIST => Err(MsvcKitError::Other(format!(
+            "Refusing to reuse an existing directory at {:?}",
+            path
+        ))),
+        Err(error) if error == rustix::io::Errno::LOOP => Err(reparse(path)),
+        Err(error) => Err(plain(error)),
+    }
+}
+
 pub(super) fn create_or_open_dir(
     parent: &DirHandle,
     name: &OsString,

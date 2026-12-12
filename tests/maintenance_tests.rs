@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 
 use msvc_kit::installer::lock_v2::{self, InstalledDiff};
 use msvc_kit::installer::maintenance::{
-    clean_installation, repair_installation, verify_installation, CleanSelection,
+    clean_installation, clean_installation_hooked, repair_installation, verify_installation,
+    CleanFaultHook, CleanSelection,
 };
 use msvc_kit::installer::transaction::{self, FaultHook};
 
@@ -461,4 +462,690 @@ async fn clean_is_idempotent_after_the_manifest_is_retired() {
     assert_eq!(again.already_missing, 0);
     assert!(again.errors.is_empty(), "{:?}", again.errors);
     assert!(again.manifests_removed.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// P1: install-scoped ownership. Two installs share a file; cleaning one must
+// never delete the shared file or retire the other install's claim.
+// ---------------------------------------------------------------------------
+
+const SHARED: &str = "VC/Tools/MSVC/14.45.1/bin/Hostx64/x64/shared.dll";
+const A_ONLY: &str = "VC/Tools/MSVC/14.45.1/lib/x64/a.lib";
+const B_ONLY: &str = "VC/Tools/MSVC/14.45.1/lib/x64/b.lib";
+
+/// A fixture that can install several distinct payloads (each a distinct
+/// install with its own manifest) into one root, through real transactions.
+struct MultiInstallFixture {
+    _guard: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl MultiInstallFixture {
+    fn new() -> Self {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        Self {
+            _guard: guard,
+            root,
+        }
+    }
+
+    /// Install a payload (a zip of `entries`) under `package_id` with a fresh
+    /// transaction, returning the install id.
+    async fn install(&self, package_id: &str, entries: &[(&str, &[u8])]) -> String {
+        self.install_with_version(package_id, entries, VERSION)
+            .await
+    }
+
+    /// Like [`Self::install`] but with an explicit selection version, so two
+    /// installs can be targeted independently by a component clean.
+    async fn install_with_version(
+        &self,
+        package_id: &str,
+        entries: &[(&str, &[u8])],
+        version: &str,
+    ) -> String {
+        let payload = self._guard.path().join(format!("{package_id}.vsix"));
+        make_zip(&payload, entries);
+        let mut tx =
+            transaction::Transaction::begin(&self.root, "multi", FaultHook::none()).unwrap();
+        let staged = tx
+            .stage_package(
+                package_id,
+                std::slice::from_ref(&payload),
+                &HashMap::new(),
+                |_| true,
+            )
+            .await
+            .unwrap();
+        tx.set_selection("msvc", version, "x64", "x64");
+        let merged = tx.merge(std::slice::from_ref(&staged)).unwrap();
+        let outcome = tx.commit(&merged).await.unwrap();
+        outcome.transaction_id
+    }
+
+    fn ownership(&self) -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(transaction::ownership_path(&self.root)).unwrap())
+            .unwrap()
+    }
+
+    fn manifests(&self) -> Vec<String> {
+        let dir = self.root.join(".msvc-kit").join("installed-manifests");
+        std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .trim_end_matches(".json")
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.root.join(relative)
+    }
+}
+
+/// Two installs claim the same path with identical bytes; cleaning one must
+/// keep the file and the other install's claim.
+#[tokio::test]
+async fn clean_of_one_install_keeps_a_shared_file() {
+    let fx = MultiInstallFixture::new();
+    let install_a = fx
+        .install("pkg.a", &[(SHARED, b"shared-bytes"), (A_ONLY, b"a-bytes")])
+        .await;
+    let install_b = fx
+        .install_with_version(
+            "pkg.b",
+            &[(SHARED, b"shared-bytes"), (B_ONLY, b"b-bytes")],
+            "14.45.2",
+        )
+        .await;
+
+    // Both installs claim the shared path.
+    let ownership = fx.ownership();
+    let claims = ownership["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"].as_str() == Some(SHARED.to_lowercase().as_str()))
+        .unwrap()["claims"]
+        .as_array()
+        .unwrap();
+    let claim_ids: Vec<&str> = claims
+        .iter()
+        .map(|claim| claim["install_id"].as_str().unwrap())
+        .collect();
+    assert!(claim_ids.contains(&install_a.as_str()));
+    assert!(claim_ids.contains(&install_b.as_str()));
+
+    // Clean install A only (B uses a different version, so the component
+    // selection for 14.45.1 does not touch it).
+    let report = clean_installation(
+        &fx.root,
+        &CleanSelection::Component {
+            component: "msvc".to_string(),
+            version: Some(VERSION.to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // A's unique file is removed; the shared file is KEPT (B still claims it).
+    assert!(!fx.path(A_ONLY).exists(), "a-only must be removed");
+    assert_eq!(
+        std::fs::read(fx.path(SHARED)).unwrap(),
+        b"shared-bytes",
+        "shared file must survive A's clean"
+    );
+    assert!(fx.path(B_ONLY).exists(), "b-only must be untouched");
+    assert_eq!(
+        report.kept_shared,
+        vec![SHARED.to_string()],
+        "the shared file must be reported as kept-shared: {report:?}"
+    );
+    assert!(report.incomplete.is_empty(), "{report:?}");
+
+    // A's claim is gone, B's claim remains.
+    let ownership = fx.ownership();
+    let shared_entry = ownership["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"].as_str() == Some(SHARED.to_lowercase().as_str()))
+        .unwrap();
+    let claim_ids: Vec<&str> = shared_entry["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|claim| claim["install_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        !claim_ids.contains(&install_a.as_str()),
+        "A's claim must be dropped: {claim_ids:?}"
+    );
+    assert!(claim_ids.contains(&install_b.as_str()));
+
+    // A's manifest is retired; B's manifest survives.
+    let manifests = fx.manifests();
+    assert!(!manifests.contains(&install_a), "{manifests:?}");
+    assert!(manifests.contains(&install_b), "{manifests:?}");
+}
+
+/// Cleaning the LAST install removes the shared file only after the last claim
+/// is gone, and only if the bytes still match.
+#[tokio::test]
+async fn clean_of_last_install_deletes_the_shared_file() {
+    let fx = MultiInstallFixture::new();
+    fx.install("pkg.a", &[(SHARED, b"shared-bytes"), (A_ONLY, b"a-bytes")])
+        .await;
+    fx.install("pkg.b", &[(SHARED, b"shared-bytes"), (B_ONLY, b"b-bytes")])
+        .await;
+
+    // Clean A, then B.
+    clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+
+    assert!(
+        !fx.path(SHARED).exists(),
+        "after the last claim is gone the file must be deleted"
+    );
+    assert!(!fx.path(A_ONLY).exists());
+    assert!(!fx.path(B_ONLY).exists());
+    assert!(fx.manifests().is_empty());
+    // The ownership index no longer claims the shared path.
+    let ownership = fx.ownership();
+    assert!(
+        !ownership["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"].as_str() == Some(SHARED.to_lowercase().as_str())),
+        "no residual claim for the deleted file: {ownership}"
+    );
+}
+
+/// A modified shared file is preserved: its bytes drifted, so no install can
+/// claim the current bytes, and the clean must not delete them.
+#[tokio::test]
+async fn clean_keeps_a_modified_shared_file() {
+    let fx = MultiInstallFixture::new();
+    fx.install("pkg.a", &[(SHARED, b"shared-bytes")]).await;
+    fx.install("pkg.b", &[(SHARED, b"shared-bytes")]).await;
+    std::fs::write(fx.path(SHARED), b"user-tampered").unwrap();
+
+    let report = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read(fx.path(SHARED)).unwrap(),
+        b"user-tampered",
+        "modified shared bytes must be preserved"
+    );
+    // The file is preserved and reported as kept (as shared by whichever
+    // install ran first, as modified by whichever ran second).
+    assert!(
+        report.kept_shared.contains(&SHARED.to_string())
+            || report.kept_modified.contains(&SHARED.to_string()),
+        "{report:?}"
+    );
+    // Both installs' claims for this path are dropped (bytes are no longer
+    // theirs), but the file survives.
+    let ownership = fx.ownership();
+    assert!(
+        !ownership["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"].as_str() == Some(SHARED.to_lowercase().as_str())),
+        "no claim should remain for modified bytes: {ownership}"
+    );
+}
+
+/// Two installs both selected for cleanup in one invocation: shared files
+/// survive the first, are deleted by the second (last claim gone).
+#[tokio::test]
+async fn clean_both_installs_in_one_invocation() {
+    let fx = MultiInstallFixture::new();
+    fx.install("pkg.a", &[(SHARED, b"shared-bytes")]).await;
+    fx.install("pkg.b", &[(SHARED, b"shared-bytes")]).await;
+
+    let report = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    // Both installs cleaned; the shared file is deleted only once, by the
+    // install whose clean saw no other claimant. The other install kept it as
+    // shared.
+    assert!(!fx.path(SHARED).exists());
+    assert_eq!(report.removed, 1, "{report:?}");
+    assert_eq!(report.kept_shared.len(), 1, "{report:?}");
+    assert!(report.incomplete.is_empty(), "{report:?}");
+    assert!(fx.manifests().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// P1: ownership-index migration (v1 package-ID owners -> v2 install claims).
+// ---------------------------------------------------------------------------
+
+fn write_v1_ownership(root: &Path, entries: serde_json::Value) {
+    let dir = root.join(".msvc-kit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let doc = serde_json::json!({
+        "schema": "msvc-kit.ownership.v1",
+        "entries": entries
+    });
+    std::fs::write(
+        dir.join("ownership.json"),
+        serde_json::to_vec_pretty(&doc).unwrap(),
+    )
+    .unwrap();
+}
+
+/// SHA-256 hex of bytes.
+fn sha_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// A v1 index (package IDs in `owners`) plus a valid manifest: migration must
+/// reconstruct install-scoped claims from the manifest, never reinterpret the
+/// package IDs as install IDs, and never delete a file it cannot attribute.
+#[tokio::test]
+async fn migration_reconstructs_install_claims_from_manifests() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    // Overwrite the v2 index produced by the transaction with a v1 index whose
+    // `owners` hold PACKAGE ids (the historical bug). The manifest (written by
+    // the real transaction) is the authoritative per-install record.
+    write_v1_ownership(
+        &fixture.root,
+        serde_json::json!([
+            {
+                "path": FILE_A.to_lowercase(),
+                "sha256": sha_hex(b"cl-bytes"),
+                "kind": "file",
+                "owners": ["Microsoft.VC.14.45.1.Tools"]
+            }
+        ]),
+    );
+
+    // A clean forces the index to be loaded (and migrated) and persisted. Use
+    // a selection that matches no manifest, so the migration is written but the
+    // migrated claims are not dropped by a clean.
+    let report = clean_installation(
+        &fixture.root,
+        &CleanSelection::Component {
+            component: "none".to_string(),
+            version: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(report.incomplete.is_empty(), "{report:?}");
+
+    // The persisted index is v2 and its claim carries the install id from the
+    // manifest, NOT the package id from the v1 `owners`.
+    let ownership: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(transaction::ownership_path(&fixture.root)).unwrap())
+            .unwrap();
+    assert_eq!(ownership["schema"].as_str(), Some("msvc-kit.ownership.v2"));
+    let entry = ownership["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"].as_str() == Some(FILE_A.to_lowercase().as_str()))
+        .expect("FILE_A must be attributed");
+    let claim = &entry["claims"][0];
+    // The install_id is the manifest's install id, not a package id.
+    assert!(
+        claim["install_id"]
+            .as_str()
+            .is_some_and(|id| id.contains('-')),
+        "install id must be a transaction id, not a package id: {claim}"
+    );
+    // The package attribution is preserved in the claim.
+    assert_eq!(claim["package_ids"][0].as_str(), Some("msvc"));
+}
+
+/// A v1 entry with no matching manifest has no recoverable owner: it must be
+/// marked unresolved and never deleted, even when its bytes still match.
+#[tokio::test]
+async fn migration_marks_orphaned_entries_unresolved() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    // The manifest was already retired (as if a prior clean ran), but a v1
+    // entry for a path no manifest covers survives.
+    let manifest_dir = fixture.root.join(".msvc-kit").join("installed-manifests");
+    std::fs::remove_dir_all(&manifest_dir).unwrap();
+    std::fs::write(fixture.path(FILE_A), b"cl-bytes").unwrap();
+    write_v1_ownership(
+        &fixture.root,
+        serde_json::json!([
+            {
+                "path": FILE_A.to_lowercase(),
+                "sha256": sha_hex(b"cl-bytes"),
+                "kind": "file",
+                "owners": ["Microsoft.VC.14.45.1.Tools"]
+            }
+        ]),
+    );
+
+    let _report = clean_installation(&fixture.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    // No manifest is selected, so nothing is cleaned, but the migration must
+    // mark the orphaned entry unresolved and NOT delete the file.
+    assert!(fixture.path(FILE_A).exists(), "orphaned file must be kept");
+    let ownership: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(transaction::ownership_path(&fixture.root)).unwrap())
+            .unwrap();
+    let entry = ownership["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"].as_str() == Some(FILE_A.to_lowercase().as_str()))
+        .expect("entry must survive migration");
+    assert_eq!(entry["unresolved"].as_bool(), Some(true));
+    assert!(entry["claims"].as_array().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// P1: failed cleanup must not silently retire manifests or ownership.
+// ---------------------------------------------------------------------------
+
+/// A deletion I/O error (injected at the identity-checked deletion boundary)
+/// must NOT retire the manifest or drop the failed file's ownership claim:
+/// the install is reported incomplete and a later clean retries.
+#[tokio::test]
+async fn injected_deletion_failure_keeps_manifest_and_claims() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    let install_id = lock_v2::load_installed_manifest(&fixture.root, None)
+        .unwrap()
+        .install_id;
+    let armed = std::sync::atomic::AtomicBool::new(false);
+
+    let report = clean_installation_hooked(
+        &fixture.root,
+        &CleanSelection::All,
+        &CleanFaultHook::before_delete(move || {
+            if !armed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(msvc_kit::MsvcKitError::Other(
+                    "injected deletion failure".to_string(),
+                ));
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+
+    // The first file's deletion failed (operational). The manifest is NOT
+    // retired and the install is reported incomplete.
+    assert!(
+        report.errors.iter().any(|e| e.contains("failed to remove")),
+        "{:?}",
+        report.errors
+    );
+    assert_eq!(report.incomplete, vec![install_id.clone()], "{report:?}");
+    assert_eq!(report.removed, 1, "one file (FILE_B) still resolved");
+    // The failed file (FILE_A) is not deleted; FILE_B was removed.
+    assert!(fixture.path(FILE_A).exists(), "failed file must survive");
+    assert!(!fixture.path(FILE_B).exists(), "resolved file is removed");
+    // The manifest survives for retry.
+    let manifest_path = fixture
+        .root
+        .join(".msvc-kit")
+        .join("installed-manifests")
+        .join(format!("{install_id}.json"));
+    assert!(manifest_path.exists(), "manifest must survive a failure");
+    // The failed file's ownership claim survives.
+    let ownership: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(transaction::ownership_path(&fixture.root)).unwrap())
+            .unwrap();
+    let file_a_claim = ownership["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"].as_str() == Some(FILE_A.to_lowercase().as_str()))
+        .expect("FILE_A claim must survive");
+    assert!(
+        file_a_claim["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|claim| claim["install_id"].as_str() == Some(install_id.as_str())),
+        "the failed file's claim must remain: {file_a_claim}"
+    );
+
+    // A retry (hook no longer fires) converges: both files removed, manifest
+    // retired, claims dropped.
+    let retry = clean_installation(&fixture.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert_eq!(retry.removed, 1, "{retry:?}");
+    assert_eq!(retry.already_missing, 1, "{retry:?}");
+    assert!(retry.incomplete.is_empty(), "{retry:?}");
+    assert!(!fixture.path(FILE_A).exists());
+    assert!(!fixture.path(FILE_B).exists());
+    assert!(!manifest_path.exists(), "manifest retired after success");
+    let ownership: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(transaction::ownership_path(&fixture.root)).unwrap())
+            .unwrap();
+    assert!(
+        ownership["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["claims"].as_array().unwrap().is_empty()
+                && entry["unresolved"].as_bool() != Some(true)),
+        "no claims should remain: {ownership}"
+    );
+}
+
+/// A manifest-retirement failure must be reported and must not let the clean
+/// claim success: the install is incomplete, but its ownership data (the
+/// claims for the resolved files) is already dropped — which is correct because
+/// those files were physically removed and are no longer owned.
+#[tokio::test]
+async fn manifest_retirement_failure_is_reported() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    let install_id = lock_v2::load_installed_manifest(&fixture.root, None)
+        .unwrap()
+        .install_id;
+    let manifest_path = fixture
+        .root
+        .join(".msvc-kit")
+        .join("installed-manifests")
+        .join(format!("{install_id}.json"));
+    let armed = std::sync::atomic::AtomicBool::new(false);
+
+    let report = clean_installation_hooked(
+        &fixture.root,
+        &CleanSelection::All,
+        &CleanFaultHook::before_manifest_retirement(move || {
+            if !armed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(msvc_kit::MsvcKitError::Other(
+                    "injected manifest-retirement failure".to_string(),
+                ));
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+
+    // The retirement failed: reported as incomplete, not as a success.
+    assert_eq!(report.incomplete, vec![install_id.clone()], "{report:?}");
+    assert!(report.manifests_removed.is_empty(), "{report:?}");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("failed to remove manifest")),
+        "{:?}",
+        report.errors
+    );
+    // The files were physically removed (their claims dropped) but the
+    // manifest survives (retirement failed). The install is NOT fully cleaned.
+    assert!(!fixture.path(FILE_A).exists());
+    assert!(!fixture.path(FILE_B).exists());
+    assert!(
+        manifest_path.exists(),
+        "manifest survives a retirement failure"
+    );
+
+    // A retry converges: files already missing, manifest retired.
+    let retry = clean_installation(&fixture.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert!(retry.incomplete.is_empty(), "{retry:?}");
+    assert!(retry.manifests_removed.len() == 1, "{retry:?}");
+    assert!(!manifest_path.exists());
+}
+
+/// An ownership-index write failure must not produce a false successful
+/// uninstall: the manifest survives and the install is incomplete.
+#[tokio::test]
+async fn ownership_write_failure_does_not_report_success() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    let install_id = lock_v2::load_installed_manifest(&fixture.root, None)
+        .unwrap()
+        .install_id;
+    let manifest_path = fixture
+        .root
+        .join(".msvc-kit")
+        .join("installed-manifests")
+        .join(format!("{install_id}.json"));
+
+    let report = clean_installation_hooked(
+        &fixture.root,
+        &CleanSelection::All,
+        &CleanFaultHook::before_ownership_write(|| {
+            Err(msvc_kit::MsvcKitError::Other(
+                "injected ownership-write failure".to_string(),
+            ))
+        }),
+    )
+    .await
+    .unwrap();
+
+    // The ownership write failed after the files were resolved: the manifest
+    // must NOT be retired (a false success is forbidden) and the install is
+    // incomplete. The on-disk ownership index is unchanged.
+    assert_eq!(report.incomplete, vec![install_id.clone()], "{report:?}");
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("failed to persist ownership")),
+        "{:?}",
+        report.errors
+    );
+    assert!(manifest_path.exists(), "manifest must not be retired");
+    // The on-disk index still holds the install's claims (the write failed).
+    let ownership: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(transaction::ownership_path(&fixture.root)).unwrap())
+            .unwrap();
+    assert!(
+        ownership["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["claims"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|claim| claim["install_id"].as_str() == Some(install_id.as_str()))),
+        "the on-disk index must still hold the install's claims: {ownership}"
+    );
+}
+
+/// A manifest with an unresolved ownership entry must fail closed: the file is
+/// not deleted and the manifest is preserved for a human decision.
+#[tokio::test]
+async fn unresolved_ownership_fails_closed() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    // Add a manifest (install-orphan) that records FILE_A, and mark the
+    // ownership entry for FILE_A unresolved.
+    write_manifest(
+        &fixture.root,
+        "orphan.json",
+        serde_json::json!([manifest_entry(FILE_A, b"cl-bytes")]),
+    );
+    let ownership_path = transaction::ownership_path(&fixture.root);
+    let mut ownership: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ownership_path).unwrap()).unwrap();
+    for entry in ownership["entries"].as_array_mut().unwrap() {
+        if entry["path"].as_str() == Some(FILE_A.to_lowercase().as_str()) {
+            entry["unresolved"] = serde_json::Value::Bool(true);
+        }
+    }
+    std::fs::write(
+        &ownership_path,
+        serde_json::to_vec_pretty(&ownership).unwrap(),
+    )
+    .unwrap();
+
+    let report = clean_installation(&fixture.root, &CleanSelection::All)
+        .await
+        .unwrap();
+
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.contains("ownership is unresolved")),
+        "unresolved must be reported: {:?}",
+        report.errors
+    );
+    assert!(
+        fixture.path(FILE_A).exists(),
+        "unresolved file must not be deleted"
+    );
+    assert!(
+        fixture
+            .root
+            .join(".msvc-kit")
+            .join("installed-manifests")
+            .join("orphan.json")
+            .exists(),
+        "the manifest describing the unresolved file must be preserved"
+    );
+    // The ownership claim is preserved too: the install is recorded incomplete.
+    assert!(
+        report.incomplete.iter().any(|id| id == "orphan"),
+        "the install must be recorded incomplete: {:?}",
+        report.incomplete
+    );
+    let ownership: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ownership_path).unwrap()).unwrap();
+    assert!(
+        ownership["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |entry| entry["path"].as_str() == Some(FILE_A.to_lowercase().as_str())
+                    && entry["unresolved"].as_bool() == Some(true)
+            ),
+        "the unresolved entry must still be present: {ownership}"
+    );
 }

@@ -41,9 +41,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::contracts::{
-    InstalledFileEntry, InstalledManifest, JournalEvent, JournalEventKind, ManifestPayload,
-    ManifestSelection, OwnershipEntry, OwnershipIndexDocument, TransactionState,
-    INSTALLED_MANIFEST_SCHEMA, OWNERSHIP_INDEX_SCHEMA, TRANSACTION_JOURNAL_SCHEMA,
+    CleanupJournalDocument, InstalledFileEntry, InstalledManifest, JournalEvent, JournalEventKind,
+    ManifestPayload, ManifestSelection, OwnershipClaim, OwnershipEntry, OwnershipIndexDocument,
+    OwnershipIndexDocumentV1, TransactionState, INSTALLED_MANIFEST_SCHEMA, OWNERSHIP_INDEX_SCHEMA,
+    OWNERSHIP_INDEX_SCHEMA_V1, TRANSACTION_JOURNAL_SCHEMA,
 };
 use super::secure_fs::{EntryKind, SecureRoot};
 use crate::downloader::hash::compute_file_hash;
@@ -64,6 +65,14 @@ pub(crate) const INSTALLED_MANIFESTS_DIR: &str = "installed-manifests";
 pub(crate) const OWNERSHIP_FILE: &str = "ownership.json";
 pub(crate) const JOURNAL_FILE: &str = "journal.jsonl";
 pub(crate) const NEEDS_RECOVERY_FILE: &str = "needs-recovery.json";
+pub(crate) const CLEANUP_DIR: &str = "cleanup";
+/// The per-install cleanup journal file name (`cleanup-<install-id>.json`).
+pub(crate) fn cleanup_journal_name(install_id: &str) -> String {
+    format!("cleanup-{install_id}.json")
+}
+/// Quarantine directory base (Unix identity-checked deletion staging).
+#[cfg(not(windows))]
+pub(crate) const CLEAN_QUARANTINE_DIR: &str = "clean-quarantine";
 
 /// Where a fault injection (or real failure) sits in the transaction
 /// lifecycle. Used by tests (spec 08 §10) and by failure diagnostics.
@@ -360,40 +369,246 @@ fn open_existing_root(root: &Path) -> Result<Option<SecureRoot>> {
     }
 }
 
-/// Drop one install's ownership claims after a manifest-driven uninstall.
+/// Remove `install_id`'s claims from the document. When `paths` is given, only
+/// those paths are touched; otherwise every entry is filtered.
 ///
-/// Paths whose owner list becomes empty are removed from the index, so the
-/// registry never keeps claiming files that were deleted. Files shared with
-/// other selections keep their remaining owners. Errors are propagated: an
-/// uninstall that cannot update the registry must not report success.
-pub(crate) fn drop_owner_entries(root: &Path, install_id: &str) -> Result<()> {
-    let Some(secure) = open_existing_root(root)? else {
-        return Ok(());
-    };
-    let path = Path::new(".msvc-kit").join(OWNERSHIP_FILE);
-    if secure.classify(&path)?.is_none() {
-        return Ok(());
-    }
-    let mut document = load_ownership_secure(&secure)?;
+/// `paths` is a set of canonical paths whose claim must be dropped (files that
+/// resolved during a clean). A path not in the set keeps its claim. Unresolved
+/// entries are never dropped regardless.
+pub(crate) fn drop_install_claims_in_place(
+    document: &mut OwnershipIndexDocument,
+    install_id: &str,
+    paths: Option<&std::collections::HashSet<String>>,
+) {
     for entry in &mut document.entries {
-        entry.owners.retain(|owner| owner != install_id);
+        if let Some(paths) = paths {
+            if !paths.contains(&entry.path) {
+                continue;
+            }
+        }
+        if entry.unresolved {
+            // An unresolved owner is never dropped: the path may be shared by
+            // an install we cannot identify, and removing the only evidence
+            // would let a later uninstall delete a still-owned file.
+            continue;
+        }
+        entry.claims.retain(|claim| claim.install_id != install_id);
     }
-    document.entries.retain(|entry| !entry.owners.is_empty());
-    let bytes = serde_json::to_vec_pretty(&document)?;
-    secure.write_file_atomic(&path, &bytes)
+    document
+        .entries
+        .retain(|entry| !entry.claims.is_empty() || entry.unresolved);
 }
 
-/// Load the ownership index through the secure root, or an empty one when the
-/// root predates it.
-fn load_ownership_secure(secure: &SecureRoot) -> Result<OwnershipIndexDocument> {
+/// Load the ownership index through the secure root, or an empty v2 document
+/// when the root predates it. A pre-v2 index is migrated in memory to the v2
+/// install-scoped model using the installed manifests as the authoritative
+/// per-install record; the migrated document is returned but not persisted
+/// here (the caller persists it with the next write).
+pub(crate) fn load_ownership_secure(secure: &SecureRoot) -> Result<OwnershipIndexDocument> {
     let path = Path::new(".msvc-kit").join(OWNERSHIP_FILE);
     match secure.read_file(&path)? {
         None => Ok(OwnershipIndexDocument {
             schema: OWNERSHIP_INDEX_SCHEMA.to_string(),
             entries: Vec::new(),
         }),
-        Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Some(bytes) => {
+            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            match value["schema"].as_str() {
+                Some(OWNERSHIP_INDEX_SCHEMA) => Ok(serde_json::from_value(value)?),
+                Some(OWNERSHIP_INDEX_SCHEMA_V1) => {
+                    // Migration is its own atomic commit: a v1 index is
+                    // reconstructed and persisted immediately, so a caller
+                    // that loads (and migrates) the index and then returns
+                    // early (e.g. no manifests to clean) still leaves a
+                    // durable v2 index. The in-memory copy and the on-disk
+                    // v2 are the same document from here on.
+                    let migrated =
+                        migrate_ownership_v1_secure(secure, serde_json::from_value(value)?)?;
+                    persist_ownership_secure(secure, &migrated)?;
+                    Ok(migrated)
+                }
+                Some(other) => Err(MsvcKitError::Other(format!(
+                    "Refusing to read ownership index with unknown schema {other:?}"
+                ))),
+                None => Err(MsvcKitError::Other(
+                    "Refusing to read ownership index without a schema marker".to_string(),
+                )),
+            }
+        }
     }
+}
+
+/// Reconstruct install-scoped claims for a pre-v2 ownership index.
+///
+/// A v1 `owners` field holds **package** IDs, never install IDs, so it is
+/// never reinterpreted as install ownership. The installed manifests are the
+/// authoritative per-install record: each manifest contributes one claim per
+/// recorded file (`{install_id: manifest.install_id, package_ids: file.owners}`).
+///
+/// A v1 entry whose path is NOT covered by any manifest has an unrecoverable
+/// owner (its manifest was retired or is missing/corrupt) and is marked
+/// `unresolved`, which protects it from deletion until a human resolves it.
+/// Conflicting recorded digests for one path (two manifests, different
+/// digests) do not by themselves make a file unresolved: the on-disk digest
+/// is the entry's `sha256` and each claim's manifest digest is checked at
+/// cleanup time (a claim whose bytes no longer match is kept, not deleted).
+///
+/// Migration never deletes an entry: it only adds claims or marks an entry
+/// unresolved, and it is idempotent (a repeated call reconstructs the same
+/// claims from the same manifests).
+fn migrate_ownership_v1_secure(
+    secure: &SecureRoot,
+    v1: OwnershipIndexDocumentV1,
+) -> Result<OwnershipIndexDocument> {
+    let manifests = read_all_manifests_secure(secure)?;
+    let mut by_path: HashMap<String, OwnershipEntry> = HashMap::new();
+    for entry in v1.entries {
+        by_path.insert(
+            entry.path.clone(),
+            OwnershipEntry {
+                path: entry.path,
+                sha256: entry.sha256,
+                kind: entry.kind,
+                claims: Vec::new(),
+                unresolved: false,
+            },
+        );
+    }
+    // Add a claim per manifest file; a path not in the v1 index is created
+    // from the manifest (the manifest is authoritative for what its install
+    // recorded). The entry's sha256 stays the on-disk truth.
+    for (_, manifest) in manifests {
+        let manifest_id = manifest.install_id.clone();
+        for file in &manifest.files {
+            let key = file.path.replace('\\', "/").to_lowercase();
+            let entry = by_path
+                .entry(key.clone())
+                .or_insert_with(|| OwnershipEntry {
+                    path: key,
+                    sha256: Some(file.sha256.clone()),
+                    kind: file.kind.clone(),
+                    claims: Vec::new(),
+                    unresolved: false,
+                });
+            let claim = OwnershipClaim {
+                install_id: manifest_id.clone(),
+                package_ids: file.owners.clone(),
+            };
+            if !entry
+                .claims
+                .iter()
+                .any(|existing| existing.install_id == claim.install_id)
+            {
+                entry.claims.push(claim);
+            }
+        }
+    }
+    // A v1 entry not covered by any manifest has no recoverable owner: mark
+    // it unresolved (protected). Never silently drop it.
+    for entry in by_path.values_mut() {
+        if entry.claims.is_empty() {
+            entry.unresolved = true;
+        }
+    }
+    let mut entries: Vec<OwnershipEntry> = by_path.into_values().collect();
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(OwnershipIndexDocument {
+        schema: OWNERSHIP_INDEX_SCHEMA.to_string(),
+        entries,
+    })
+}
+
+/// Read every installed manifest through the secure root. A manifest that is
+/// a reparse point or unreadable is skipped (its files then have no claim in
+/// the migration, which marks them unresolved rather than guessing).
+fn read_all_manifests_secure(secure: &SecureRoot) -> Result<Vec<(PathBuf, InstalledManifest)>> {
+    let dir = Path::new(".msvc-kit").join(INSTALLED_MANIFESTS_DIR);
+    let mut manifests = Vec::new();
+    let Some(kind) = secure.classify_kind(&dir)? else {
+        return Ok(manifests);
+    };
+    if kind != EntryKind::Dir {
+        return Err(MsvcKitError::Other(format!(
+            "Installed manifests path is not a directory: {:?}",
+            dir
+        )));
+    }
+    for (name, kind) in secure.list_dir(&dir)? {
+        if kind != EntryKind::File {
+            continue;
+        }
+        let relative = dir.join(&name);
+        let Some(bytes) = secure.read_file(&relative)? else {
+            continue;
+        };
+        if let Ok(manifest) = serde_json::from_slice::<InstalledManifest>(&bytes) {
+            manifests.push((relative, manifest));
+        }
+    }
+    Ok(manifests)
+}
+
+/// Persist an ownership index through the secure root (atomic). The caller is
+/// responsible for having loaded and migrated the index first; a caller that
+/// loaded a v1 index and then persists writes the v2 schema, which is the
+/// migration commit.
+pub(crate) fn persist_ownership_secure(
+    secure: &SecureRoot,
+    document: &OwnershipIndexDocument,
+) -> Result<()> {
+    let path = Path::new(".msvc-kit").join(OWNERSHIP_FILE);
+    let bytes = serde_json::to_vec_pretty(document)?;
+    secure.write_file_atomic(&path, &bytes)
+}
+
+/// Load a cleanup journal for an install, or `None` when none was written
+/// (the install was never cleaned before).
+pub(crate) fn load_cleanup_journal(
+    secure: &SecureRoot,
+    install_id: &str,
+) -> Result<Option<CleanupJournalDocument>> {
+    let path = Path::new(".msvc-kit")
+        .join(CLEANUP_DIR)
+        .join(cleanup_journal_name(install_id));
+    let Some(bytes) = secure.read_file(&path)? else {
+        return Ok(None);
+    };
+    let document: CleanupJournalDocument = serde_json::from_slice(&bytes)?;
+    if document.install_id != install_id {
+        return Err(MsvcKitError::Other(format!(
+            "Cleanup journal for {install_id} is corrupt (claims {})",
+            document.install_id
+        )));
+    }
+    Ok(Some(document))
+}
+
+/// Persist a cleanup journal (atomic). Creates the control directory first.
+pub(crate) fn persist_cleanup_journal(
+    secure: &SecureRoot,
+    document: &CleanupJournalDocument,
+) -> Result<()> {
+    let dir = Path::new(".msvc-kit").join(CLEANUP_DIR);
+    secure.ensure_dir(&dir)?;
+    let path = dir.join(cleanup_journal_name(&document.install_id));
+    let bytes = serde_json::to_vec_pretty(document)?;
+    secure.write_file_atomic(&path, &bytes)
+}
+
+/// Remove a cleanup journal once its install is fully cleaned.
+pub(crate) fn discard_cleanup_journal(secure: &SecureRoot, install_id: &str) -> Result<()> {
+    let dir = Path::new(".msvc-kit").join(CLEANUP_DIR);
+    let path = dir.join(cleanup_journal_name(install_id));
+    secure.remove_file(&path)?;
+    // Best-effort: remove the control dir if it is now empty.
+    if matches!(secure.classify_kind(&dir), Ok(Some(EntryKind::Dir))) {
+        if let Ok(entries) = secure.list_dir(&dir) {
+            if entries.is_empty() {
+                let _ = secure.remove_empty_dir(&dir);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Legacy installation evidence, built only from *verifiable* credentials.
@@ -550,6 +765,10 @@ pub struct Transaction {
     /// Ownership entries added by this transaction (path -> entry), for
     /// rollback bookkeeping.
     ownership_added: HashMap<String, OwnershipEntry>,
+    /// Canonical keys this transaction created or replaced (wrote new bytes),
+    /// as opposed to skipped. A skipped file keeps bytes that may predate the
+    /// ownership index, so an existing unresolved flag on it is preserved.
+    recreated_keys: HashSet<String>,
     /// Held for the transaction lifetime so concurrent installers, bundle,
     /// clean and recovery on the same root serialize.
     _root_lock: Option<crate::toolchain_lock::RootLock>,
@@ -688,6 +907,7 @@ impl Transaction {
             state: TransactionState::Created,
             faults,
             ownership_added: HashMap::new(),
+            recreated_keys: HashSet::new(),
             _root_lock: Some(root_lock),
             selection: None,
             payload_refs: Vec::new(),
@@ -1271,13 +1491,18 @@ impl Transaction {
                     )?;
                     created += 1;
                     written.push(journal_path.clone());
+                    self.recreated_keys.insert(key.clone());
                     self.ownership_added.insert(
                         key.clone(),
                         OwnershipEntry {
                             path: key.clone(),
                             sha256: Some(file.sha256.clone()),
                             kind: "file".to_string(),
-                            owners: file.owners.clone(),
+                            claims: vec![OwnershipClaim {
+                                install_id: self.tx_id.clone(),
+                                package_ids: file.owners.clone(),
+                            }],
+                            unresolved: false,
                         },
                     );
                 }
@@ -1292,7 +1517,11 @@ impl Transaction {
                             path: key.clone(),
                             sha256: Some(file.sha256.clone()),
                             kind: "file".to_string(),
-                            owners: file.owners.clone(),
+                            claims: vec![OwnershipClaim {
+                                install_id: self.tx_id.clone(),
+                                package_ids: file.owners.clone(),
+                            }],
+                            unresolved: false,
                         },
                     );
                 }
@@ -1363,13 +1592,18 @@ impl Transaction {
                         Some(file.sha256.clone()),
                     )?;
                     written.push(journal_path.clone());
+                    self.recreated_keys.insert(key.clone());
                     self.ownership_added.insert(
                         key.clone(),
                         OwnershipEntry {
                             path: key.clone(),
                             sha256: Some(file.sha256.clone()),
                             kind: "file".to_string(),
-                            owners: file.owners.clone(),
+                            claims: vec![OwnershipClaim {
+                                install_id: self.tx_id.clone(),
+                                package_ids: file.owners.clone(),
+                            }],
+                            unresolved: false,
                         },
                     );
                 }
@@ -1415,10 +1649,30 @@ impl Transaction {
             {
                 Some(existing) => {
                     existing.sha256 = entry.sha256.clone();
-                    for owner in &entry.owners {
-                        if !existing.owners.contains(owner) {
-                            existing.owners.push(owner.clone());
+                    // Add or update this install's claim. Claims are keyed by
+                    // install ID: the same install re-installing a file keeps
+                    // one claim (its package attribution may change).
+                    let existing_claim = existing
+                        .claims
+                        .iter_mut()
+                        .find(|claim| claim.install_id == self.tx_id);
+                    match existing_claim {
+                        Some(claim) => {
+                            claim.package_ids = entry.claims[0].package_ids.clone();
                         }
+                        None => {
+                            existing.claims.push(entry.claims[0].clone());
+                        }
+                    }
+                    // A transaction that created or replaced the file wrote
+                    // the current bytes and is the authoritative owner of
+                    // them; any unknown (migrated) owner's manifest would
+                    // record different bytes and its clean would see
+                    // `Modified`, so the file is still protected by digest.
+                    // A skip leaves pre-existing bytes that may be shared, so
+                    // keep the conservative unresolved flag there.
+                    if self.recreated_keys.contains(key) {
+                        existing.unresolved = false;
                     }
                 }
                 None => ownership.entries.push(entry.clone()),
@@ -2021,6 +2275,7 @@ pub async fn recover_pending(root: &Path) -> Result<RecoveryReport> {
             state: TransactionState::Committing,
             faults: FaultHook::none(),
             ownership_added: HashMap::new(),
+            recreated_keys: HashSet::new(),
             // recover_pending already holds the root lock for this root.
             _root_lock: None,
             selection: None,

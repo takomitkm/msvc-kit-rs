@@ -69,6 +69,11 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
+// `transaction` is used only by the Unix quarantine recovery path (and its
+// tests); Windows deletion is not capture-based, so the import is Unix-only to
+// keep the Windows build warning-free.
+#[cfg(not(windows))]
+use super::transaction;
 use crate::error::{MsvcKitError, Result};
 
 /// Identity of one filesystem object (device + inode on Unix, volume serial +
@@ -90,6 +95,28 @@ pub(crate) enum EntryKind {
     /// A symlink, junction, mount point, or any other reparse point.
     Reparse,
 }
+
+/// The quarantine capture marker (`msvc-kit.clean-quarantine.v1`), written
+/// **before** an entry is renamed into the quarantine so a crash at any later
+/// point still leaves a record that lets recovery restore the original.
+#[cfg(not(windows))]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuarantineMarker {
+    schema: String,
+    /// Root-relative path the entry was captured from (canonical).
+    original: String,
+    /// Digest the caller verified before capture (for identity checks).
+    expected_sha256: String,
+    recorded_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[cfg(not(windows))]
+const QUARANTINE_MARKER_SCHEMA: &str = "msvc-kit.clean-quarantine.v1";
+#[cfg(not(windows))]
+const QUARANTINE_ITEM_NAME: &str = "item";
+#[cfg(not(windows))]
+const QUARANTINE_MARKER_NAME: &str = "CAPTURE.json";
 
 /// Outcome of an identity-checked deletion (see
 /// [`SecureRoot::remove_verified_hooked`]).
@@ -231,6 +258,18 @@ impl SecureRoot {
             .walk_parent(relative, true)?
             .ok_or_else(|| missing(relative))?;
         imp::create_dir(parent.handle(self), &parent.leaf, relative)
+    }
+
+    /// Create one new directory with restrictive owner-only permissions
+    /// (`0o700`); fails if the entry already exists. Used for quarantine run
+    /// directories that must not be traversable by other users. Unix-only:
+    /// Windows deletion is not capture-based and has no quarantine.
+    #[cfg(not(windows))]
+    pub(crate) fn create_dir_private(&self, relative: &Path) -> Result<()> {
+        let parent = self
+            .walk_parent(relative, true)?
+            .ok_or_else(|| missing(relative))?;
+        imp::create_dir_private(parent.handle(self), &parent.leaf, relative)
     }
 
     /// Classify a path without following reparse points. A reparse point is an
@@ -450,8 +489,14 @@ impl SecureRoot {
 
     /// Unix identity-checked deletion: atomically capture the name into a
     /// private directory, verify the captured object, then unlink only that
-    /// object. Anything that fails verification is restored with a
-    /// no-replace rename.
+    /// object. Anything that fails verification is restored with a no-replace
+    /// rename; a restore that cannot complete leaves the captured object in
+    /// quarantine with a recovery marker (never silently lost).
+    ///
+    /// Every failure path after capture is handled explicitly through
+    /// [`QuarantineGuard`]: the captured object is either restored to its
+    /// original name, or left in an explicit recoverable state that
+    /// [`SecureRoot::recover_quarantine`] resolves later.
     #[cfg(not(windows))]
     fn remove_verified_captured(
         &self,
@@ -467,128 +512,170 @@ impl SecureRoot {
                 relative
             )));
         }
-        let run_relative = self.create_quarantine_dir()?;
-        let item_relative = run_relative.join("item");
-        let quarantine = self
-            .walk_parent(&item_relative, true)?
-            .ok_or_else(|| missing(&item_relative))?;
-        // Atomic capture of *whatever* currently owns the name. From here on
-        // the original name is free, so a failed verification can restore the
-        // captured entry without ever overwriting something else.
-        if let Err(error) = imp::rename_child(
-            parent.handle(self),
-            &parent.leaf,
-            quarantine.handle(self),
-            &quarantine.leaf,
-            false,
-            relative,
-        ) {
-            let _ = self.remove_empty_dir(&run_relative);
-            return match error {
-                MsvcKitError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
-                    Ok(VerifiedRemoval::Missing)
-                }
-                other => Err(other),
-            };
+        let mut guard = match QuarantineGuard::capture(self, parent, relative, expected_sha256) {
+            Ok(guard) => guard,
+            Err(error) => {
+                // The source was missing (capture never moved anything) or the
+                // capture failed for another reason. Nothing was captured, so
+                // this is a clean missing/error, not a stranded entry.
+                return match error {
+                    MsvcKitError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
+                        Ok(VerifiedRemoval::Missing)
+                    }
+                    other => Err(other),
+                };
+            }
+        };
+        match guard.classify_and_verify(expected) {
+            Ok(outcome) => Ok(outcome),
+            Err(verify_error) => {
+                // The captured object must not be lost. Restore it; if that is
+                // impossible, leave it recoverable and surface the location.
+                guard.restore_or_recover(&verify_error)
+            }
         }
-        let captured_kind =
-            imp::classify(quarantine.handle(self), &quarantine.leaf, &item_relative)?;
-        let Some(captured_kind) = captured_kind else {
+    }
+
+    /// Recover every captured quarantine entry that a previous Unix cleanup
+    /// left stranded (a crash, an I/O error, or a restore whose original name
+    /// was occupied).
+    ///
+    /// For each run directory under `.msvc-kit/clean-quarantine`:
+    /// - a marker + `item` means the entry was captured but never resolved:
+    ///   it is restored to its original name (no-replace); if the name is now
+    ///   occupied, the entry is kept and a recovery error is surfaced;
+    /// - a marker without an `item` means the capture never completed: the
+    ///   marker is cleaned up;
+    /// - an `item` without a marker is an old-format leftover with no known
+    ///   original name: it is left in place and reported, never deleted.
+    ///
+    /// This must run before new deletions so a stranded entry is never
+    /// overwritten by a later capture at the same path.
+    #[cfg(not(windows))]
+    pub(crate) fn recover_quarantine(&self) -> Result<()> {
+        let base = Path::new(".msvc-kit").join(transaction::CLEAN_QUARANTINE_DIR);
+        let Some(kind) = self.classify_kind(&base)? else {
+            return Ok(());
+        };
+        if kind != EntryKind::Dir {
             return Err(MsvcKitError::Other(format!(
-                "Refusing to delete {:?}: the captured entry vanished from the quarantine \
-                 before it could be verified",
-                relative
+                "Refusing to scan quarantine: {:?} is not a directory",
+                base
+            )));
+        }
+        for (name, kind) in self.list_dir(&base)? {
+            if kind != EntryKind::Dir {
+                continue;
+            }
+            let run_relative = base.join(&name);
+            let marker_relative = run_relative.join(QUARANTINE_MARKER_NAME);
+            let item_relative = run_relative.join(QUARANTINE_ITEM_NAME);
+            let has_marker = self.classify(&marker_relative)?.is_some();
+            let has_item = self.classify(&item_relative)?.is_some();
+            if has_marker && has_item {
+                let marker = self.read_quarantine_marker(&run_relative)?;
+                let item = self
+                    .walk_parent(&item_relative, false)?
+                    .ok_or_else(|| missing(&item_relative))?;
+                let restore = self.restore_quarantine_item(&marker, &item, &run_relative);
+                if let Err(error) = restore {
+                    // Keep the marker and item: the object is still recoverable.
+                    return Err(MsvcKitError::Other(format!(
+                        "Quarantine recovery for {:?} could not complete: {error}. The object \
+                         remains under {:?} with its recovery marker",
+                        marker.original, run_relative
+                    )));
+                }
+            } else if has_marker && !has_item {
+                // Capture never completed; nothing to restore. Clean the marker.
+                let _ = self.remove_file(&marker_relative);
+                let _ = self.remove_empty_dir(&run_relative);
+                let _ = self.remove_empty_dir(&base);
+            } else if has_item && !has_marker {
+                // Old-format leftover: no known original name. Do not delete a
+                // potentially valuable entry; leave it and surface it.
+                return Err(MsvcKitError::Other(format!(
+                    "Quarantine entry under {:?} has no capture marker and cannot be restored; \
+                     it was left in place for manual resolution",
+                    run_relative
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore a captured entry to its original path with a no-replace rename.
+    /// On success the quarantine run directory is removed. When the original
+    /// name is occupied, the captured entry is preserved and a recovery error
+    /// is returned (the caller surfaces the exact location).
+    #[cfg(not(windows))]
+    fn restore_quarantine_item(
+        &self,
+        marker: &QuarantineMarker,
+        item: &ParentAndLeaf,
+        run_relative: &Path,
+    ) -> Result<()> {
+        // Resolve the original parent through a fresh no-follow walk; a
+        // junction planted at the original path since capture is refused.
+        let original = PathBuf::from(&marker.original);
+        let Some(original_parent) = self.walk_parent(&original, false)? else {
+            return Err(MsvcKitError::Other(format!(
+                "Original path {:?} no longer has a resolvable parent",
+                marker.original
             )));
         };
-        if captured_kind != EntryKind::File {
-            return self.restore_captured(parent, relative, &quarantine, &run_relative);
-        }
-        let mut captured =
-            imp::open_file_read(quarantine.handle(self), &quarantine.leaf, &item_relative)?
-                .ok_or_else(|| missing(&item_relative))?;
-        let actual = captured.hash()?;
-        let identity = captured.id;
-        if !actual.eq_ignore_ascii_case(expected_sha256) {
-            drop(captured);
-            return self.restore_captured(parent, relative, &quarantine, &run_relative);
-        }
-        if identity != expected {
-            drop(captured);
-            return self.restore_substituted(parent, relative, &quarantine, &run_relative);
-        }
-        drop(captured);
-        imp::remove_entry(quarantine.handle(self), &quarantine.leaf, &item_relative)?;
-        self.discard_quarantine_dir(&run_relative);
-        Ok(VerifiedRemoval::Removed)
-    }
-
-    #[cfg(not(windows))]
-    fn restore_captured(
-        &self,
-        parent: &ParentAndLeaf,
-        relative: &Path,
-        quarantine: &ParentAndLeaf,
-        run_relative: &Path,
-    ) -> Result<VerifiedRemoval> {
+        // `item` is the captured object's parent (the quarantine run
+        // directory) plus its leaf name; that is the rename source. The
+        // destination is the original name in its (freshly walked) parent.
         match imp::rename_child(
-            quarantine.handle(self),
-            &quarantine.leaf,
-            parent.handle(self),
-            &parent.leaf,
+            item.handle(self),
+            &item.leaf,
+            original_parent.handle(self),
+            &original_parent.leaf,
             false,
-            relative,
+            &original,
         ) {
             Ok(()) => {
-                self.discard_quarantine_dir(run_relative);
-                let kind = imp::classify(parent.handle(self), &parent.leaf, relative)?;
-                Ok(if kind == Some(EntryKind::File) {
-                    VerifiedRemoval::Modified
-                } else {
-                    VerifiedRemoval::NotRegular
-                })
+                let _ = self.remove_file(&run_relative.join(QUARANTINE_MARKER_NAME));
+                let _ = self.remove_empty_dir(run_relative);
+                if let Some(base) = run_relative.parent() {
+                    let _ = self.remove_empty_dir(base);
+                }
+                Ok(())
             }
             Err(error) => Err(MsvcKitError::Other(format!(
-                "Refusing to delete {:?}: the entry changed while it was being removed and the \
-                 captured object could not be restored to its original name ({error}). It was \
-                 NOT deleted and remains under {:?}",
-                relative, run_relative
+                "restore failed ({error}); the original name is occupied or the rename was refused"
             ))),
         }
     }
 
+    /// Read a quarantine capture marker from a run directory.
     #[cfg(not(windows))]
-    fn restore_substituted(
-        &self,
-        parent: &ParentAndLeaf,
-        relative: &Path,
-        quarantine: &ParentAndLeaf,
-        run_relative: &Path,
-    ) -> Result<VerifiedRemoval> {
-        match imp::rename_child(
-            quarantine.handle(self),
-            &quarantine.leaf,
-            parent.handle(self),
-            &parent.leaf,
-            false,
-            relative,
-        ) {
-            Ok(()) => {
-                self.discard_quarantine_dir(run_relative);
-                Ok(VerifiedRemoval::Substituted)
-            }
-            Err(error) => Err(MsvcKitError::Other(format!(
-                "Refusing to delete {:?}: its name was substituted while it was being removed \
-                 and the replacement could not be restored to the original name ({error}). The \
-                 replacement was NOT deleted and remains under {:?}",
-                relative, run_relative
-            ))),
+    fn read_quarantine_marker(&self, run_relative: &Path) -> Result<QuarantineMarker> {
+        let bytes = self
+            .read_file(&run_relative.join(QUARANTINE_MARKER_NAME))?
+            .ok_or_else(|| missing(&run_relative.join(QUARANTINE_MARKER_NAME)))?;
+        let marker: QuarantineMarker = serde_json::from_slice(&bytes)?;
+        if marker.schema != QUARANTINE_MARKER_SCHEMA {
+            return Err(MsvcKitError::Other(format!(
+                "Refusing to restore quarantine entry with unknown schema {:?}",
+                marker.schema
+            )));
         }
+        Ok(marker)
     }
 
-    /// Create one fresh per-deletion directory under the pinned control tree.
+    /// Create one fresh per-deletion quarantine run directory under the pinned
+    /// control tree, with restrictive owner-only permissions.
+    ///
+    /// The directory is created with `0o700` (owner-only) and its name is a
+    /// fresh random value, so untrusted directory entries cannot be planted
+    /// inside it and a stale run is detectable by its marker. The control base
+    /// is created/opened through the secure root, so a reparse point on the
+    /// path is refused rather than followed.
     #[cfg(not(windows))]
     fn create_quarantine_dir(&self) -> Result<PathBuf> {
-        let base = Path::new(".msvc-kit").join("clean-quarantine");
+        let base = Path::new(".msvc-kit").join(transaction::CLEAN_QUARANTINE_DIR);
         self.ensure_dir(&base)?;
         let unique = format!(
             "run-{:016x}-{:08x}",
@@ -596,18 +683,10 @@ impl SecureRoot {
             std::process::id()
         );
         let run_relative = base.join(unique);
-        self.create_dir(&run_relative)?;
+        // Restrictive owner-only mode (0o700). The create goes through the
+        // pinned parent handle; the mode is set on the opened directory.
+        self.create_dir_private(&run_relative)?;
         Ok(run_relative)
-    }
-
-    /// Best-effort removal of the empty per-deletion directory and its empty
-    /// parent. A hostile entry left in the quarantine is never recursed into.
-    #[cfg(not(windows))]
-    fn discard_quarantine_dir(&self, run_relative: &Path) {
-        let _ = self.remove_empty_dir(run_relative);
-        if let Some(base) = run_relative.parent() {
-            let _ = self.remove_empty_dir(base);
-        }
     }
 
     /// Remove one directory that must already be empty.
@@ -784,6 +863,252 @@ fn normal_components(relative: &Path) -> Result<Vec<OsString>> {
         }
     }
     Ok(out)
+}
+
+/// The state of a Unix identity-checked deletion after the entry has been
+/// captured into quarantine.
+///
+/// The captured entry must never be silently lost: once it is renamed into the
+/// quarantine run directory, every subsequent outcome is handled explicitly —
+/// the entry is either deleted (verified), restored to its original name, or
+/// left in an explicit recoverable state (a capture marker plus the item, under
+/// a known quarantine location) that [`SecureRoot::recover_quarantine`] later
+/// resolves. This is a state machine, not an RAII destructor that could ignore
+/// a restoration failure.
+#[cfg(not(windows))]
+struct QuarantineGuard<'a> {
+    root: &'a SecureRoot,
+    /// Original (capture source) parent and leaf.
+    original_parent: &'a ParentAndLeaf,
+    original: &'a Path,
+    /// Digest the caller verified before capture (for the identity check).
+    expected_sha256: String,
+    /// Quarantine run directory (root-relative).
+    run_relative: PathBuf,
+    /// Quarantine parent (run directory) handle and the item leaf.
+    quarantine: ParentAndLeaf,
+    /// Whether the item is still captured in quarantine (not deleted).
+    captured: bool,
+}
+
+#[cfg(not(windows))]
+impl<'a> QuarantineGuard<'a> {
+    /// Capture the current entry at `relative` into a fresh quarantine run
+    /// directory, after writing a write-ahead marker so a crash at any later
+    /// point leaves a recoverable record.
+    ///
+    /// Returns `Err` when the capture itself failed before anything was moved
+    /// (the quarantine is cleaned up).
+    fn capture(
+        root: &'a SecureRoot,
+        original_parent: &'a ParentAndLeaf,
+        original: &'a Path,
+        expected_sha256: &str,
+    ) -> Result<Self> {
+        let run_relative = root.create_quarantine_dir()?;
+        let item_relative = run_relative.join(QUARANTINE_ITEM_NAME);
+        let quarantine = root
+            .walk_parent(&item_relative, true)?
+            .ok_or_else(|| missing(&item_relative))?;
+        // Write-ahead marker: the original path and the verified digest are
+        // recorded BEFORE the rename, so a crash between marker and rename
+        // (marker only) is cleaned by recovery, and a crash after the rename
+        // (marker + item) is restored by recovery.
+        let marker = QuarantineMarker {
+            schema: QUARANTINE_MARKER_SCHEMA.to_string(),
+            original: original.to_string_lossy().replace('\\', "/").to_lowercase(),
+            expected_sha256: expected_sha256.to_string(),
+            recorded_at: chrono::Utc::now(),
+        };
+        root.write_file_atomic(
+            &run_relative.join(QUARANTINE_MARKER_NAME),
+            &serde_json::to_vec_pretty(&marker)?,
+        )?;
+        // Atomic capture of *whatever* currently owns the name. From here on
+        // the original name is free, so a failed verification can restore the
+        // captured entry without ever overwriting something else.
+        if let Err(error) = imp::rename_child(
+            original_parent.handle(root),
+            &original_parent.leaf,
+            quarantine.handle(root),
+            &quarantine.leaf,
+            false,
+            original,
+        ) {
+            // The capture failed before anything was moved: clean the marker
+            // and the run directory.
+            let _ = root.remove_file(&run_relative.join(QUARANTINE_MARKER_NAME));
+            let _ = root.remove_empty_dir(&run_relative);
+            if let Some(base) = run_relative.parent() {
+                let _ = root.remove_empty_dir(base);
+            }
+            return Err(error);
+        }
+        Ok(Self {
+            root,
+            original_parent,
+            original,
+            expected_sha256: expected_sha256.to_string(),
+            run_relative,
+            quarantine,
+            captured: true,
+        })
+    }
+
+    /// Classify and verify the captured object. Returns the deletion outcome
+    /// on success; an `Err` means the object is still captured and must be
+    /// restored (the caller calls [`Self::restore_or_recover`]).
+    fn classify_and_verify(&mut self, expected: ObjectId) -> Result<VerifiedRemoval> {
+        let item_relative = self.run_relative.join(QUARANTINE_ITEM_NAME);
+        // 1. Classify the captured object. A `?` here is an operational
+        //    failure: the object is still captured, never lost.
+        let captured_kind = imp::classify(
+            self.quarantine.handle(self.root),
+            &self.quarantine.leaf,
+            &item_relative,
+        )?;
+        let Some(captured_kind) = captured_kind else {
+            // The captured entry vanished from the quarantine: that is a
+            // recoverable state (the item is gone; the marker remains).
+            return Err(MsvcKitError::Other(format!(
+                "Refusing to delete {:?}: the captured entry vanished from the quarantine \
+                 before it could be verified",
+                self.original
+            )));
+        };
+        if captured_kind != EntryKind::File {
+            // Not a regular file (a directory or reparse point was swapped in):
+            // it is not ours to delete. Restore it.
+            self.restore_captured_object()
+        } else {
+            // 2. Re-open and hash the captured object through its handle.
+            let mut captured = imp::open_file_read(
+                self.quarantine.handle(self.root),
+                &self.quarantine.leaf,
+                &item_relative,
+            )?
+            .ok_or_else(|| missing(&item_relative))?;
+            let actual = captured.hash()?;
+            let identity = captured.id;
+            drop(captured);
+            if !actual.eq_ignore_ascii_case(&self.expected_sha256) {
+                // Bytes drifted between the caller's hash and our capture.
+                self.restore_captured_object()
+            } else if identity != expected {
+                // The name was substituted with a different object (identical
+                // bytes, different identity): restore the captured original and
+                // report the substitution.
+                self.restore_substituted()
+            } else {
+                // Verified: delete only this object.
+                imp::remove_entry(
+                    self.quarantine.handle(self.root),
+                    &self.quarantine.leaf,
+                    &item_relative,
+                )?;
+                self.captured = false;
+                self.discard_quarantine_dir();
+                Ok(VerifiedRemoval::Removed)
+            }
+        }
+    }
+
+    /// Restore the captured object to its original name, reporting the
+    /// outcome as `Modified` or `NotRegular` (the captured object was kept).
+    fn restore_captured_object(&mut self) -> Result<VerifiedRemoval> {
+        if self.restore_inner()? {
+            self.captured = false;
+            let kind = imp::classify(
+                self.original_parent.handle(self.root),
+                &self.original_parent.leaf,
+                self.original,
+            )?;
+            Ok(if kind == Some(EntryKind::File) {
+                VerifiedRemoval::Modified
+            } else {
+                VerifiedRemoval::NotRegular
+            })
+        } else {
+            Err(self.recovery_error("the captured entry changed"))
+        }
+    }
+
+    /// Restore the captured original after a substitution (a different object
+    /// now occupies the name), reporting `Substituted`.
+    fn restore_substituted(&mut self) -> Result<VerifiedRemoval> {
+        if self.restore_inner()? {
+            self.captured = false;
+            Ok(VerifiedRemoval::Substituted)
+        } else {
+            Err(self.recovery_error(
+                "its name was substituted while it was being removed and the replacement could \
+                 not be restored to the original name",
+            ))
+        }
+    }
+
+    /// Handle a verification/classification failure: restore the captured
+    /// object, or leave it in an explicit recoverable state. Never loses it.
+    fn restore_or_recover(&mut self, verify_error: &MsvcKitError) -> Result<VerifiedRemoval> {
+        if self.restore_inner()? {
+            self.captured = false;
+            Err(MsvcKitError::Other(verify_error.to_string()))
+        } else {
+            Err(self.recovery_error(&format!(
+                "verification failed ({verify_error}) and the original name is occupied"
+            )))
+        }
+    }
+
+    /// Attempt to restore the captured object to its original name with a
+    /// no-replace rename. Returns `true` when restored (quarantine marker and
+    /// run directory removed); `false` when the original name is occupied or
+    /// the rename is refused — the captured object is preserved in quarantine
+    /// with its marker, and no replacement is ever overwritten or deleted.
+    fn restore_inner(&mut self) -> Result<bool> {
+        match imp::rename_child(
+            self.quarantine.handle(self.root),
+            &self.quarantine.leaf,
+            self.original_parent.handle(self.root),
+            &self.original_parent.leaf,
+            false,
+            self.original,
+        ) {
+            Ok(()) => {
+                self.captured = false;
+                let _ = self
+                    .root
+                    .remove_file(&self.run_relative.join(QUARANTINE_MARKER_NAME));
+                self.discard_quarantine_dir();
+                Ok(true)
+            }
+            Err(_) => {
+                // The original name is occupied or the rename refused. Never
+                // overwrite the replacement, never delete the captured object:
+                // keep marker + item under the run directory.
+                Ok(false)
+            }
+        }
+    }
+
+    /// Build the error that surfaces a recoverable state with its exact
+    /// quarantine location. The captured object and its marker remain on disk.
+    fn recovery_error(&self, reason: &str) -> MsvcKitError {
+        MsvcKitError::Other(format!(
+            "Refusing to delete {:?}: {reason}. The original file was NOT deleted and is \
+             preserved under {:?} with its recovery marker; run a subsequent cleanup to \
+             recover it",
+            self.original, self.run_relative
+        ))
+    }
+
+    /// Best-effort removal of the now-empty run directory and its empty parent.
+    fn discard_quarantine_dir(&self) {
+        let _ = self.root.remove_empty_dir(&self.run_relative);
+        if let Some(base) = self.run_relative.parent() {
+            let _ = self.root.remove_empty_dir(base);
+        }
+    }
 }
 
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -963,6 +1288,190 @@ mod tests {
             std::fs::read(outside.join("sentinel.txt")).unwrap(),
             b"keep",
             "the reparse target must not be touched"
+        );
+    }
+
+    /// A captured entry left stranded (marker + item in a quarantine run
+    /// directory) must be restored to its original path by `recover_quarantine`,
+    /// and the run directory must be cleaned up.
+    #[cfg(not(windows))]
+    #[test]
+    fn recover_quarantine_restores_a_stranded_capture() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().join("root");
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir").join("file.txt"), b"payload").unwrap();
+
+        let secure = SecureRoot::open(&root).unwrap();
+        // Simulate a crash after capture: the item was renamed into a fresh
+        // quarantine run directory and the write-ahead marker was left.
+        secure.ensure_dir(Path::new(".msvc-kit")).unwrap();
+        let base = Path::new(".msvc-kit").join(transaction::CLEAN_QUARANTINE_DIR);
+        secure.ensure_dir(&base).unwrap();
+        let run = base.join("run-0001");
+        secure.ensure_dir(&run).unwrap();
+        let original = "dir/file.txt";
+        let marker = QuarantineMarker {
+            schema: QUARANTINE_MARKER_SCHEMA.to_string(),
+            original: original.to_string(),
+            expected_sha256: "0000".to_string(),
+            recorded_at: chrono::Utc::now(),
+        };
+        secure
+            .write_file_atomic(
+                &run.join(QUARANTINE_MARKER_NAME),
+                &serde_json::to_vec_pretty(&marker).unwrap(),
+            )
+            .unwrap();
+        // Move the file into the quarantine item slot.
+        let file_parent = secure
+            .walk_parent(Path::new("dir/file.txt"), false)
+            .unwrap()
+            .unwrap();
+        let item_parent = secure
+            .walk_parent(&run.join(QUARANTINE_ITEM_NAME), true)
+            .unwrap()
+            .unwrap();
+        imp::rename_child(
+            file_parent.handle(&secure),
+            &file_parent.leaf,
+            item_parent.handle(&secure),
+            &item_parent.leaf,
+            false,
+            Path::new("dir/file.txt"),
+        )
+        .unwrap();
+
+        assert!(!root.join("dir").join("file.txt").exists(), "captured");
+        secure.recover_quarantine().unwrap();
+        assert_eq!(
+            std::fs::read(root.join("dir").join("file.txt")).unwrap(),
+            b"payload",
+            "the stranded entry must be restored to its original path"
+        );
+        assert!(
+            !root
+                .join(".msvc-kit")
+                .join(transaction::CLEAN_QUARANTINE_DIR)
+                .exists()
+                || secure.list_dir(&base).unwrap().is_empty(),
+            "the quarantine run directory must be cleaned up"
+        );
+    }
+
+    /// A capture that never completed (marker only, no item) must be cleaned
+    /// up by recovery without touching anything else.
+    #[cfg(not(windows))]
+    #[test]
+    fn recover_quarantine_cleans_an_incomplete_capture() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let secure = SecureRoot::open(&root).unwrap();
+        secure.ensure_dir(Path::new(".msvc-kit")).unwrap();
+        let base = Path::new(".msvc-kit").join(transaction::CLEAN_QUARANTINE_DIR);
+        secure.ensure_dir(&base).unwrap();
+        let run = base.join("run-0001");
+        secure.ensure_dir(&run).unwrap();
+        let marker = QuarantineMarker {
+            schema: QUARANTINE_MARKER_SCHEMA.to_string(),
+            original: "dir/file.txt".to_string(),
+            expected_sha256: "0000".to_string(),
+            recorded_at: chrono::Utc::now(),
+        };
+        secure
+            .write_file_atomic(
+                &run.join(QUARANTINE_MARKER_NAME),
+                &serde_json::to_vec_pretty(&marker).unwrap(),
+            )
+            .unwrap();
+
+        secure.recover_quarantine().unwrap();
+        // The marker-only run directory is removed; the quarantine base is
+        // either gone (fully cleaned) or empty.
+        let leftover: Vec<PathBuf> = match secure.list_dir(&base) {
+            Ok(entries) => entries.into_iter().map(|(name, _)| name.into()).collect(),
+            Err(_) => Vec::new(),
+        };
+        assert!(
+            leftover.is_empty(),
+            "the empty run directory must be removed: {leftover:?}"
+        );
+    }
+
+    /// When the original name is re-occupied after capture, recovery must NOT
+    /// overwrite it (no-replace): the captured entry is preserved in the
+    /// quarantine with its marker, and a recovery error is surfaced.
+    #[cfg(not(windows))]
+    #[test]
+    fn recover_quarantine_keeps_a_capture_when_original_is_occupied() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().join("root");
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::write(root.join("dir").join("file.txt"), b"payload").unwrap();
+
+        let secure = SecureRoot::open(&root).unwrap();
+        secure.ensure_dir(Path::new(".msvc-kit")).unwrap();
+        let base = Path::new(".msvc-kit").join(transaction::CLEAN_QUARANTINE_DIR);
+        secure.ensure_dir(&base).unwrap();
+        let run = base.join("run-0001");
+        secure.ensure_dir(&run).unwrap();
+        let marker = QuarantineMarker {
+            schema: QUARANTINE_MARKER_SCHEMA.to_string(),
+            original: "dir/file.txt".to_string(),
+            expected_sha256: "0000".to_string(),
+            recorded_at: chrono::Utc::now(),
+        };
+        secure
+            .write_file_atomic(
+                &run.join(QUARANTINE_MARKER_NAME),
+                &serde_json::to_vec_pretty(&marker).unwrap(),
+            )
+            .unwrap();
+        let file_parent = secure
+            .walk_parent(Path::new("dir/file.txt"), false)
+            .unwrap()
+            .unwrap();
+        let item_parent = secure
+            .walk_parent(&run.join(QUARANTINE_ITEM_NAME), true)
+            .unwrap()
+            .unwrap();
+        imp::rename_child(
+            file_parent.handle(&secure),
+            &file_parent.leaf,
+            item_parent.handle(&secure),
+            &item_parent.leaf,
+            false,
+            Path::new("dir/file.txt"),
+        )
+        .unwrap();
+        // Re-occupy the original name with a DIFFERENT object (the bytes a
+        // user may have written in the meantime).
+        std::fs::write(root.join("dir").join("file.txt"), b"user-replaced").unwrap();
+
+        let error = secure.recover_quarantine().unwrap_err();
+        assert!(
+            error.to_string().contains("could not complete"),
+            "the occupied original must be surfaced: {error}"
+        );
+        // The user's replacement is untouched.
+        assert_eq!(
+            std::fs::read(root.join("dir").join("file.txt")).unwrap(),
+            b"user-replaced",
+            "the replacement must not be overwritten"
+        );
+        // The captured original is still preserved under the quarantine.
+        let item_relative = run.join(QUARANTINE_ITEM_NAME);
+        assert!(
+            secure.classify(&item_relative).unwrap().is_some(),
+            "the captured object must not be lost"
+        );
+        assert!(
+            secure
+                .classify(&run.join(QUARANTINE_MARKER_NAME))
+                .unwrap()
+                .is_some(),
+            "the recovery marker must remain so the object stays recoverable"
         );
     }
 }

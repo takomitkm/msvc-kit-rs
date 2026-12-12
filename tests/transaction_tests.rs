@@ -113,10 +113,13 @@ fn write_owned_file(root: &Path, path: &str, contents: &[u8]) {
         "path": key,
         "sha256": sha(contents),
         "kind": "file",
-        "owners": ["owned-1"]
+        "claims": [{
+            "install_id": "owned-install",
+            "package_ids": ["owned-1"]
+        }]
     }));
     let doc = serde_json::json!({
-        "schema": "msvc-kit.ownership.v1",
+        "schema": "msvc-kit.ownership.v2",
         "entries": entries
     });
     std::fs::write(&index, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
@@ -201,7 +204,8 @@ async fn commit_fresh_root_writes_files_ownership_and_manifest() {
     let installed = fx.root.join(REL_FILE);
     assert_eq!(std::fs::read(&installed).unwrap(), b"content-a");
 
-    // Ownership index records the file with its digest and owner.
+    // Ownership index records the file with its digest and an install-scoped
+    // claim carrying the package attribution.
     let ownership: serde_json::Value =
         serde_json::from_slice(&std::fs::read(transaction::ownership_path(&fx.root)).unwrap())
             .unwrap();
@@ -209,7 +213,14 @@ async fn commit_fresh_root_writes_files_ownership_and_manifest() {
         ownership["entries"][0]["path"].as_str(),
         Some(REL_FILE.to_lowercase().as_str())
     );
-    assert_eq!(ownership["entries"][0]["owners"][0].as_str(), Some(PKG));
+    assert_eq!(
+        ownership["entries"][0]["claims"][0]["install_id"].as_str(),
+        Some(outcome.transaction_id.as_str())
+    );
+    assert_eq!(
+        ownership["entries"][0]["claims"][0]["package_ids"][0].as_str(),
+        Some(PKG)
+    );
 
     // Installed manifest for this install id exists and matches.
     let tx_id = outcome.transaction_id.clone();
@@ -276,13 +287,24 @@ async fn reinstall_identical_files_skips_writes_and_adds_owner() {
     let ownership: serde_json::Value =
         serde_json::from_slice(&std::fs::read(transaction::ownership_path(&fx.root)).unwrap())
             .unwrap();
-    let owners: Vec<&str> = ownership["entries"][0]["owners"]
-        .as_array()
-        .unwrap()
+    // Two installs (plan-1 and plan-2) claim the same path; each claim keeps
+    // its own package attribution. The install-scoped claims model must not
+    // conflate them.
+    let claims = ownership["entries"][0]["claims"].as_array().unwrap();
+    let install_ids: Vec<&str> = claims
         .iter()
+        .map(|claim| claim["install_id"].as_str().unwrap())
+        .collect();
+    assert!(install_ids.len() >= 2, "claims: {claims:?}");
+    let packages: Vec<&str> = claims
+        .iter()
+        .flat_map(|claim| claim["package_ids"].as_array().unwrap().iter())
         .map(|value| value.as_str().unwrap())
         .collect();
-    assert!(owners.contains(&PKG) && owners.contains(&"other.package"));
+    assert!(
+        packages.contains(&PKG) && packages.contains(&"other.package"),
+        "packages: {packages:?}"
+    );
     assert_eq!(std::fs::read(fx.root.join(REL_FILE)).unwrap(), b"same");
 }
 

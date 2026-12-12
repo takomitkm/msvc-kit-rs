@@ -11,7 +11,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::error::{MsvcKitError, Result};
-use crate::installer::contracts::InstalledManifest;
+use crate::installer::contracts::{
+    CleanupJournalDocument, CleanupResolution, CleanupResolutionEntry, InstalledFileEntry,
+    InstalledManifest, OwnershipIndexDocument, CLEANUP_JOURNAL_SCHEMA,
+};
 use crate::installer::lock_v2::{self, InstalledDiff};
 use crate::installer::secure_fs::{EntryKind, SecureRoot, VerifiedRemoval};
 use crate::installer::transaction;
@@ -35,10 +38,16 @@ pub struct CleanReport {
     pub removed: usize,
     /// Files kept because their bytes changed since install (never deleted).
     pub kept_modified: Vec<String>,
+    /// Files kept because another installation still claims them (shared).
+    pub kept_shared: Vec<String>,
     /// Files that were already absent.
     pub already_missing: usize,
     /// Manifests retired because their selection was cleaned.
     pub manifests_removed: Vec<String>,
+    /// Install IDs whose cleanup could not complete (operational failure or
+    /// unresolved ownership); their manifests and claims are preserved for
+    /// retry and are NOT reported as cleaned.
+    pub incomplete: Vec<String>,
     /// Non-fatal errors, reported instead of swallowed.
     pub errors: Vec<String>,
 }
@@ -53,6 +62,94 @@ pub struct RepairReport {
     pub repaired_files: Option<usize>,
 }
 
+/// Test-only fault injection for the manifest-driven clean path.
+///
+/// Mirrors the transaction [`transaction::FaultHook`]: it registers deterministic side
+/// effects / failures at real operation boundaries (the per-file deletion, the
+/// ownership-index write, and the manifest retirement), so a cleanup failure
+/// is reproduced without timing. Production code uses [`CleanFaultHook::none`].
+#[derive(Clone, Default)]
+pub struct CleanFaultHook {
+    before_delete: Option<std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    before_ownership_write: Option<std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    before_manifest_retirement: Option<std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+}
+
+impl std::fmt::Debug for CleanFaultHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CleanFaultHook")
+            .field("has_before_delete", &self.before_delete.is_some())
+            .field(
+                "has_before_ownership_write",
+                &self.before_ownership_write.is_some(),
+            )
+            .field(
+                "has_before_manifest_retirement",
+                &self.before_manifest_retirement.is_some(),
+            )
+            .finish()
+    }
+}
+
+impl CleanFaultHook {
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// Register a deterministic side effect that runs immediately before each
+    /// identity-checked file deletion. Returning `Err` aborts that file's
+    /// removal as an operational failure (the file is not deleted, the manifest
+    /// is preserved). Test-only and hidden from the generated docs.
+    #[doc(hidden)]
+    pub fn before_delete(action: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
+        Self {
+            before_delete: Some(std::sync::Arc::new(action)),
+            ..Self::default()
+        }
+    }
+
+    /// Register a deterministic side effect that runs immediately before the
+    /// ownership index is persisted. Returning `Err` makes the index write
+    /// fail, which must prevent a false successful uninstall. Test-only.
+    #[doc(hidden)]
+    pub fn before_ownership_write(action: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
+        Self {
+            before_ownership_write: Some(std::sync::Arc::new(action)),
+            ..Self::default()
+        }
+    }
+
+    /// Register a deterministic side effect that runs immediately before a
+    /// manifest is retired. Returning `Err` makes the retirement fail, which
+    /// must be reported without removing the ownership data of the install.
+    /// Test-only.
+    #[doc(hidden)]
+    pub fn before_manifest_retirement(
+        action: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            before_manifest_retirement: Some(std::sync::Arc::new(action)),
+            ..Self::default()
+        }
+    }
+
+    fn before_delete_ref(&self) -> Option<&dyn Fn() -> Result<()>> {
+        self.before_delete
+            .as_deref()
+            .map(|action| action as &dyn Fn() -> Result<()>)
+    }
+
+    fn fire(
+        &self,
+        hook: &Option<std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>>,
+    ) -> Result<()> {
+        if let Some(action) = hook {
+            action()?;
+        }
+        Ok(())
+    }
+}
+
 /// Verify an installed selection against its manifest. Read-only: reports
 /// missing/modified files and extra files inside the selection's directories.
 pub async fn verify_installation(
@@ -64,16 +161,40 @@ pub async fn verify_installation(
 }
 
 /// Manifest-driven uninstall: delete only files this selection recorded, and
-/// only while their bytes still match the manifest. Modified or unrecorded
-/// files are kept and reported. Never removes a whole shared directory.
+/// only while their bytes still match the manifest AND no other installation
+/// still claims them. Modified, unrecorded, shared, or unresolved files are
+/// kept and reported. Never removes a whole shared directory.
 ///
 /// Every filesystem access is anchored to an open handle for the installation
 /// root: manifests are enumerated and read without following reparse points,
 /// each recorded file is hashed through an open handle, and the deletion is
-/// identity-checked ([`SecureRoot::remove_verified_hooked`]) so the object
-/// that is deleted is the object whose bytes were verified. Empty-directory
+/// identity-checked (so the object that is deleted is the object whose bytes
+/// were verified). Empty-directory
 /// cleanup is parent-handle-relative and never recursive.
+///
+/// # Failure semantics (P1)
+///
+/// An **operational failure** (I/O error, quarantine failure, ownership-index
+/// write failure, manifest-retirement failure) never retires the manifest and
+/// never drops the affected ownership claims: the install is reported in
+/// `CleanReport::incomplete` and its manifest and claims are preserved so a
+/// later clean can converge. A file that is kept because it is **shared**
+/// (another install claims it), **modified** (bytes drifted), or **unresolved**
+/// (owner unknown) is a normal outcome, not a failure; the install's own claim
+/// is dropped and the manifest may be retired.
 pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Result<CleanReport> {
+    clean_installation_hooked(root, selection, &CleanFaultHook::none()).await
+}
+
+/// Like [`clean_installation`], with a test-only fault hook at the deletion
+/// boundary. Hidden from the generated docs: this is not a supported public
+/// API and may change without notice.
+#[doc(hidden)]
+pub async fn clean_installation_hooked(
+    root: &Path,
+    selection: &CleanSelection,
+    faults: &CleanFaultHook,
+) -> Result<CleanReport> {
     let mut report = CleanReport::default();
     // A root that does not exist has nothing to clean.
     match std::fs::symlink_metadata(root) {
@@ -85,6 +206,17 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
     // Serialize with installers on the same root; the lock file is opened
     // through the anchored root, not re-resolved by path.
     let _lock = crate::toolchain_lock::lock_installation_secure(root, &secure)?;
+
+    // Recover any object a previous Unix cleanup captured but could not
+    // resolve. A stranded object is restored (or marked for human recovery)
+    // before new deletions, so it is never overwritten by a later capture.
+    // Windows deletion is not capture-based, so this has no equivalent there.
+    #[cfg(not(windows))]
+    secure.recover_quarantine()?;
+
+    // Load (and in-memory migrate) the ownership index once for the whole
+    // run. This is the authoritative shared-file record.
+    let mut ownership = transaction::load_ownership_secure(&secure)?;
 
     let manifests_relative = Path::new(".msvc-kit").join(transaction::INSTALLED_MANIFESTS_DIR);
     let mut manifests: Vec<(PathBuf, InstalledManifest)> = Vec::new();
@@ -134,78 +266,93 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
     }
 
     let mut empty_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    // Ownership entries whose claims are removed by the end of a successful
+    // manifest clean. Persisted once per manifest after all files resolve.
+    let mut dropped_claims: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Whether the in-memory ownership index changed (migration or drops).
+    let mut ownership_dirty = false;
+
     for (manifest_relative, manifest) in manifests {
         if !selection_included(&manifest, selection) {
             continue;
         }
-        for file in &manifest.files {
-            let relative = match safe_relative(&file.path) {
-                Some(relative) => relative,
-                None => {
-                    report
-                        .errors
-                        .push(format!("refusing unsafe manifest path {:?}", file.path));
-                    continue;
+        let install_id = manifest.install_id.clone();
+        let resolved = clean_one_manifest(
+            &secure,
+            &manifest,
+            &mut ownership,
+            &mut dropped_claims,
+            &mut empty_dirs,
+            &mut report,
+            faults,
+        );
+        match resolved {
+            Ok(resolved) => {
+                if resolved.claims_dropped {
+                    ownership_dirty = true;
                 }
-            };
-            match secure.classify_kind(&relative)? {
-                None => {
-                    report.already_missing += 1;
-                    continue;
-                }
-                // A directory or reparse point is not ours to delete; keep it.
-                Some(EntryKind::Reparse) | Some(EntryKind::Dir) => {
-                    report.kept_modified.push(file.path.clone());
-                    continue;
-                }
-                Some(EntryKind::File) => {}
-            }
-            match remove_recorded_file(&secure, &relative, &file.sha256, None) {
-                Ok(VerifiedRemoval::Removed) => {
-                    report.removed += 1;
-                    if let Some(parent) = relative.parent() {
-                        if !parent.as_os_str().is_empty() {
-                            empty_dirs.insert(parent.to_path_buf());
+                // The manifest may be retired only after the ownership index
+                // is persisted, so an index write failure prevents a false
+                // successful uninstall.
+                if resolved.ready_to_retire && !resolved.had_failure {
+                    if let Err(error) = faults
+                        .fire(&faults.before_ownership_write)
+                        .and_then(|_| transaction::persist_ownership_secure(&secure, &ownership))
+                    {
+                        report.errors.push(format!(
+                            "failed to persist ownership index after cleaning {install_id}: {error}"
+                        ));
+                        report.incomplete.push(install_id);
+                        ownership_dirty = false;
+                        continue;
+                    }
+                    ownership_dirty = false;
+                    if let Err(error) = faults.fire(&faults.before_manifest_retirement) {
+                        report
+                            .errors
+                            .push(format!("failed to remove manifest: {error}"));
+                        report.incomplete.push(install_id);
+                        continue;
+                    }
+                    if secure.classify_kind(&manifest_relative)?.is_some() {
+                        match secure.remove_file(&manifest_relative) {
+                            Ok(()) => report.manifests_removed.push(
+                                manifest_relative
+                                    .file_stem()
+                                    .and_then(|stem| stem.to_str())
+                                    .unwrap_or_default()
+                                    .to_string(),
+                            ),
+                            Err(error) => {
+                                report
+                                    .errors
+                                    .push(format!("failed to remove manifest: {error}"));
+                                report.incomplete.push(install_id);
+                                continue;
+                            }
                         }
                     }
+                    if let Err(error) = transaction::discard_cleanup_journal(&secure, &install_id) {
+                        report.errors.push(format!(
+                            "failed to discard cleanup journal for {install_id}: {error}"
+                        ));
+                    }
                 }
-                Ok(VerifiedRemoval::Missing) => report.already_missing += 1,
-                Ok(VerifiedRemoval::Modified) | Ok(VerifiedRemoval::NotRegular) => {
-                    report.kept_modified.push(file.path.clone());
-                }
-                Ok(VerifiedRemoval::Substituted) => {
-                    // An active substitution is not a normal "modified file":
-                    // stop instead of continuing to delete under a tree whose
-                    // entries are being swapped.
-                    return Err(MsvcKitError::Other(format!(
-                        "Refusing to continue uninstall: {:?} was substituted while it was \
-                         being removed; the replacement was not deleted",
-                        relative
-                    )));
-                }
-                Err(error) => report
+            }
+            Err(error) => {
+                report
                     .errors
-                    .push(format!("failed to remove {}: {error}", file.path)),
+                    .push(format!("cleanup of install {install_id} aborted: {error}"));
+                report.incomplete.push(install_id);
+                // A migration may have mutated the in-memory index before the
+                // error; persist so the migration is not lost, then stop.
+                if ownership_dirty {
+                    let _ = transaction::persist_ownership_secure(&secure, &ownership);
+                }
+                continue;
             }
         }
-        // Retire this manifest and drop the selection's ownership entries.
-        if secure.classify_kind(&manifest_relative)?.is_some() {
-            match secure.remove_file(&manifest_relative) {
-                Ok(()) => report.manifests_removed.push(
-                    manifest_relative
-                        .file_stem()
-                        .and_then(|stem| stem.to_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                ),
-                Err(error) => report
-                    .errors
-                    .push(format!("failed to remove manifest: {error}")),
-            }
-        }
-        transaction::drop_owner_entries(root, &manifest.install_id)?;
     }
-
     // Remove now-empty directories, deepest first, one handle-anchored level
     // at a time; stop at the first non-empty or non-directory entry. The root
     // itself is never a candidate (relative paths always have a parent).
@@ -225,6 +372,165 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
         }
     }
     Ok(report)
+}
+
+/// Clean one installed manifest: resolve every recorded file, then (only when
+/// every file resolved without an operational failure) retire the manifest and
+/// drop this install's ownership claims.
+///
+/// Returns `Ok(true)` when the in-memory ownership index was mutated (claims
+/// dropped), `Ok(false)` when nothing changed. Returns `Err` only on an
+/// unrecoverable error that prevents a later retry; the manifest and the
+/// install's claims are preserved for a later retry, and the caller records
+/// the install as incomplete.
+fn clean_one_manifest(
+    secure: &SecureRoot,
+    manifest: &InstalledManifest,
+    ownership: &mut OwnershipIndexDocument,
+    dropped_claims: &mut std::collections::HashSet<String>,
+    empty_dirs: &mut BTreeSet<PathBuf>,
+    report: &mut CleanReport,
+    faults: &CleanFaultHook,
+) -> Result<ResolvedClean> {
+    let install_id = manifest.install_id.clone();
+    let mut journal = CleanupJournal::begin(secure, &install_id, &manifest.files)?;
+    let mut had_operational_failure = false;
+    let mut had_unresolved = false;
+
+    for file in &manifest.files {
+        let relative = match safe_relative(&file.path) {
+            Some(relative) => relative,
+            None => {
+                report
+                    .errors
+                    .push(format!("refusing unsafe manifest path {:?}", file.path));
+                had_operational_failure = true;
+                continue;
+            }
+        };
+        let key = OwnershipIndexDocument::canonical_key(&file.path);
+
+        // --- Shared-ownership decision, before any deletion. ---
+        // An unresolved entry has no trustworthy owner: fail closed.
+        if ownership.is_unresolved(&key) {
+            had_unresolved = true;
+            report.errors.push(format!(
+                "{}: ownership is unresolved; refusing to delete",
+                file.path
+            ));
+            journal.record(&key, CleanupResolution::Unresolved, None)?;
+            continue;
+        }
+        // Another install still claims this path: it is shared and must not
+        // be deleted. Only this install's own claim is removed.
+        let other_claimants = ownership.other_claimants(&key, &install_id);
+        if !other_claimants.is_empty() {
+            report.kept_shared.push(file.path.clone());
+            journal.record(
+                &key,
+                CleanupResolution::Shared,
+                Some(other_claimants.join(", ")),
+            )?;
+            // A shared file is a normal outcome: this install's claim is
+            // dropped, the other install's claim and the file remain.
+            dropped_claims.insert(key.clone());
+            continue;
+        }
+
+        match secure.classify_kind(&relative)? {
+            None => {
+                report.already_missing += 1;
+                journal.record(&key, CleanupResolution::Missing, None)?;
+                dropped_claims.insert(key.clone());
+                continue;
+            }
+            // A directory or reparse point is not ours to delete; keep it.
+            Some(EntryKind::Reparse) | Some(EntryKind::Dir) => {
+                report.kept_modified.push(file.path.clone());
+                journal.record(&key, CleanupResolution::NotRegular, None)?;
+                // A non-regular entry is intentionally preserved; the install
+                // no longer owns it, so the claim is dropped.
+                dropped_claims.insert(key.clone());
+                continue;
+            }
+            Some(EntryKind::File) => {}
+        }
+        match remove_recorded_file(secure, &relative, &file.sha256, faults.before_delete_ref()) {
+            Ok(VerifiedRemoval::Removed) => {
+                report.removed += 1;
+                if let Some(parent) = relative.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        empty_dirs.insert(parent.to_path_buf());
+                    }
+                }
+                journal.record(&key, CleanupResolution::Removed, None)?;
+                dropped_claims.insert(key.clone());
+            }
+            Ok(VerifiedRemoval::Missing) => {
+                report.already_missing += 1;
+                journal.record(&key, CleanupResolution::Missing, None)?;
+                dropped_claims.insert(key.clone());
+            }
+            Ok(VerifiedRemoval::Modified) | Ok(VerifiedRemoval::NotRegular) => {
+                report.kept_modified.push(file.path.clone());
+                journal.record(&key, CleanupResolution::Modified, None)?;
+                // Modified bytes are intentionally preserved; the install no
+                // longer owns the current bytes, so the claim is dropped.
+                dropped_claims.insert(key.clone());
+            }
+            Ok(VerifiedRemoval::Substituted) => {
+                // An active substitution is not a normal "modified file":
+                // stop instead of continuing to delete under a tree whose
+                // entries are being swapped.
+                had_operational_failure = true;
+                report.errors.push(format!(
+                    "Refusing to continue uninstall: {:?} was substituted while it was being \
+                     removed; the replacement was not deleted",
+                    relative
+                ));
+                journal.record(
+                    &key,
+                    CleanupResolution::Failed,
+                    Some("substituted".to_string()),
+                )?;
+            }
+            Err(error) => {
+                had_operational_failure = true;
+                report
+                    .errors
+                    .push(format!("failed to remove {}: {error}", file.path));
+                journal.record(&key, CleanupResolution::Failed, Some(error.to_string()))?;
+            }
+        }
+    }
+
+    // Persist the journal (accurate partial state) before any retirement.
+    journal.persist(secure)?;
+
+    if had_operational_failure || had_unresolved {
+        // Do NOT retire the manifest. Drop only the claims that DID resolve
+        // safely (deleted/missing/shared/modified files no longer need this
+        // install's claim); the unresolved/failed files keep their claims and
+        // the protection of this manifest.
+        transaction::drop_install_claims_in_place(ownership, &install_id, Some(dropped_claims));
+        report.incomplete.push(install_id.clone());
+        journal.record_failure(secure, had_operational_failure, had_unresolved)?;
+        return Ok(ResolvedClean {
+            claims_dropped: !dropped_claims.is_empty(),
+            ready_to_retire: false,
+            had_failure: true,
+        });
+    }
+
+    // Every file resolved: drop this install's claims. The caller persists
+    // the ownership index and only then retires the manifest, so an index
+    // write failure prevents a false successful uninstall.
+    transaction::drop_install_claims_in_place(ownership, &install_id, None);
+    Ok(ResolvedClean {
+        claims_dropped: true,
+        ready_to_retire: true,
+        had_failure: false,
+    })
 }
 
 /// Hash one manifest-recorded file through an opened handle and delete only
@@ -386,6 +692,100 @@ fn safe_relative(path: &str) -> Option<PathBuf> {
         return None;
     }
     Some(relative)
+}
+
+/// The outcome of resolving one manifest's files (before retirement).
+struct ResolvedClean {
+    /// Whether any ownership claims were dropped (the index is dirty).
+    claims_dropped: bool,
+    /// Whether every file resolved (no operational failure, no unresolved
+    /// owner) and the manifest may be retired.
+    ready_to_retire: bool,
+    /// Whether an operational failure or unresolved ownership was encountered.
+    had_failure: bool,
+}
+
+/// The explicit, recoverable state of one manifest-driven uninstall.
+///
+/// A journal is written write-ahead with the pending path list and updated as
+/// each file resolves, so an interrupted or failed cleanup can be resumed and
+/// reported accurately instead of silently losing metadata. It lives under
+/// `.msvc-kit/cleanup/cleanup-<install-id>.json` and is discarded only when
+/// the install is fully cleaned (manifest retired and claims dropped).
+struct CleanupJournal {
+    document: CleanupJournalDocument,
+}
+
+impl CleanupJournal {
+    /// Begin a cleanup journal for an install, resuming a prior interrupted
+    /// journal when present (its pending list is the set of paths not yet
+    /// resolved by the previous run).
+    fn begin(secure: &SecureRoot, install_id: &str, files: &[InstalledFileEntry]) -> Result<Self> {
+        let prior = transaction::load_cleanup_journal(secure, install_id)?;
+        let pending: Vec<String> = match &prior {
+            Some(prior) if !prior.pending.is_empty() => prior.pending.clone(),
+            _ => files
+                .iter()
+                .map(|file| OwnershipIndexDocument::canonical_key(&file.path))
+                .collect(),
+        };
+        let document = CleanupJournalDocument {
+            schema: CLEANUP_JOURNAL_SCHEMA.to_string(),
+            install_id: install_id.to_string(),
+            pending,
+            resolved: Vec::new(),
+            errors: Vec::new(),
+            updated_at: chrono::Utc::now(),
+        };
+        let journal = Self { document };
+        journal.persist(secure)?;
+        Ok(journal)
+    }
+
+    fn record(
+        &mut self,
+        key: &str,
+        outcome: CleanupResolution,
+        detail: Option<String>,
+    ) -> Result<()> {
+        self.document.pending.retain(|path| path != key);
+        self.document.resolved.push(CleanupResolutionEntry {
+            path: key.to_string(),
+            outcome,
+            detail,
+        });
+        self.document.updated_at = chrono::Utc::now();
+        Ok(())
+    }
+
+    fn persist(&self, secure: &SecureRoot) -> Result<()> {
+        transaction::persist_cleanup_journal(secure, &self.document)
+    }
+
+    fn record_failure(
+        &mut self,
+        secure: &SecureRoot,
+        operational: bool,
+        unresolved: bool,
+    ) -> Result<()> {
+        let mut reasons = Vec::new();
+        if operational {
+            reasons.push("operational failure");
+        }
+        if unresolved {
+            reasons.push("unresolved ownership");
+        }
+        let kind = if reasons.is_empty() {
+            "unresolved state".to_string()
+        } else {
+            reasons.join(" and ")
+        };
+        self.document
+            .errors
+            .push(format!("{kind}; manifest and claims preserved for retry"));
+        self.document.updated_at = chrono::Utc::now();
+        self.persist(secure)
+    }
 }
 
 /// Find a payload by file name under the root's download cache, accepting it

@@ -11,9 +11,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const INSTALL_RECEIPT_SCHEMA: &str = "msvc-kit.install-receipt.v1";
-pub(crate) const OWNERSHIP_INDEX_SCHEMA: &str = "msvc-kit.ownership.v1";
+pub(crate) const OWNERSHIP_INDEX_SCHEMA: &str = "msvc-kit.ownership.v2";
+/// The schema version written by the pre-v2 installer, whose `owners` field
+/// held *package* IDs rather than install IDs. Only read for migration.
+pub(crate) const OWNERSHIP_INDEX_SCHEMA_V1: &str = "msvc-kit.ownership.v1";
 pub(crate) const TRANSACTION_JOURNAL_SCHEMA: &str = "msvc-kit.transaction-journal.v1";
 pub const INSTALLED_MANIFEST_SCHEMA: &str = "msvc-kit.installed-manifest.v1";
+/// The cleanup journal schema (`msvc-kit.cleanup.v1`).
+pub(crate) const CLEANUP_JOURNAL_SCHEMA: &str = "msvc-kit.cleanup.v1";
 
 /// One file of the final installed tree (spec 03 §3.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,8 +77,26 @@ pub struct InstalledManifest {
     pub payloads: Vec<ManifestPayload>,
 }
 
-/// Per-file ownership record (spec 03 §3.6). Several owners may reference the
-/// same path only when they agree on its SHA256.
+/// One install's ownership claim on a path: which install claims the file and
+/// which packages within that install contributed it.
+///
+/// The install ID is the persistent ownership identity used for shared-file
+/// protection; `package_ids` is package attribution *within that install*
+/// (the same attribution carried by `InstalledFileEntry.owners`). Package
+/// attribution and install ownership are deliberately distinct: uninstalling
+/// one install must never remove another install's claim, and a claim is keyed
+/// by install ID so a manifest-driven uninstall can remove exactly its own
+/// claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnershipClaim {
+    pub install_id: String,
+    pub package_ids: Vec<String>,
+}
+
+/// Per-file ownership record (spec 03 §3.6). Several installs may reference
+/// the same path only when they agree on its SHA256; conflicting digests are
+/// represented as `unresolved` so cleanup fails closed instead of guessing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnershipEntry {
@@ -83,16 +106,88 @@ pub(crate) struct OwnershipEntry {
     pub sha256: Option<String>,
     /// Kind: `file` today; directories are recorded only for existence.
     pub kind: String,
-    /// Install IDs that currently reference this path.
-    pub owners: Vec<String>,
+    /// Install-scoped ownership claims on this path.
+    pub claims: Vec<OwnershipClaim>,
+    /// True when ownership could not be reconstructed reliably (a legacy
+    /// index or conflicting manifest digests left the owner unknown). An
+    /// unresolved entry is never deleted by cleanup: the path is protected
+    /// until a human resolves it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unresolved: bool,
 }
 
-/// The ownership index document (`msvc-kit.ownership.v1`).
+/// The ownership index document (`msvc-kit.ownership.v2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OwnershipIndexDocument {
     pub schema: String,
     pub entries: Vec<OwnershipEntry>,
+}
+
+impl OwnershipIndexDocument {
+    /// Canonicalize a root-relative path the way the index keys entries.
+    pub(crate) fn canonical_key(path: &str) -> String {
+        path.replace('\\', "/").to_lowercase()
+    }
+
+    /// Look up the entry for a root-relative path.
+    pub(crate) fn entry(&self, path: &str) -> Option<&OwnershipEntry> {
+        let key = Self::canonical_key(path);
+        self.entries.iter().find(|entry| entry.path == key)
+    }
+
+    /// Whether the entry for `path` is unresolved (unknown owner; must never
+    /// be deleted by cleanup).
+    pub(crate) fn is_unresolved(&self, path: &str) -> bool {
+        self.entry(path).is_some_and(|entry| entry.unresolved)
+    }
+
+    /// Install IDs (other than `install_id`) that claim `path` in this index.
+    pub(crate) fn other_claimants(&self, path: &str, install_id: &str) -> Vec<String> {
+        self.entry(path)
+            .map(|entry| {
+                entry
+                    .claims
+                    .iter()
+                    .filter(|claim| claim.install_id != install_id)
+                    .map(|claim| claim.install_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether `install_id` claims `path` in this index.
+    pub(crate) fn has_claim(&self, path: &str, install_id: &str) -> bool {
+        self.entry(path).is_some_and(|entry| {
+            entry
+                .claims
+                .iter()
+                .any(|claim| claim.install_id == install_id)
+        })
+    }
+}
+
+/// A pre-v2 ownership index (`msvc-kit.ownership.v1`) as written by the
+/// installer before install-scoped claims existed. Its `owners` field holds
+/// **package** IDs, not install IDs, so it is never interpreted as install
+/// ownership; it is read only to be migrated (its package attribution feeds
+/// the per-install claims reconstructed from installed manifests).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnershipIndexDocumentV1 {
+    pub schema: String,
+    pub entries: Vec<OwnershipEntryV1>,
+}
+
+/// One v1 ownership record (package-ID attribution in `owners`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnershipEntryV1 {
+    pub path: String,
+    pub sha256: Option<String>,
+    pub kind: String,
+    /// Package IDs that produced this path (NOT install IDs).
+    pub owners: Vec<String>,
 }
 
 /// Journal transaction state machine (spec 02 §6).
@@ -208,6 +303,57 @@ pub(crate) struct SourcePayload {
     pub acquisition: String,
 }
 
+/// One file's resolution outcome during a manifest-driven uninstall.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) enum CleanupResolution {
+    /// The file was physically deleted (identity-verified).
+    Removed,
+    /// The file was already absent.
+    Missing,
+    /// The file was kept because its bytes no longer match the manifest.
+    Modified,
+    /// The file was kept because another install still claims it.
+    Shared,
+    /// The file was kept because the path is a directory/reparse point.
+    NotRegular,
+    /// The file was kept because ownership is unresolved and cannot be
+    /// safely decided (fail closed).
+    Unresolved,
+    /// The file could not be resolved due to an operational failure; it is
+    /// retryable and its manifest must not be retired.
+    Failed,
+}
+
+/// The cleanup journal (`msvc-kit.cleanup.v1`): the explicit, recoverable
+/// state of a manifest-driven uninstall. Written write-ahead with the pending
+/// path list, updated as each file resolves, and persisted with the final
+/// outcome so an interrupted or failed cleanup can be resumed or reported
+/// accurately instead of silently losing metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CleanupJournalDocument {
+    pub schema: String,
+    pub install_id: String,
+    /// Paths not yet resolved (relative, canonical).
+    pub pending: Vec<String>,
+    /// Resolved paths with their outcome, in processing order.
+    pub resolved: Vec<CleanupResolutionEntry>,
+    /// Operational failures (I/O, quarantine, persistence) that must keep
+    /// the manifest and ownership claims intact.
+    pub errors: Vec<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One resolved path in a cleanup journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CleanupResolutionEntry {
+    pub path: String,
+    pub outcome: CleanupResolution,
+    pub detail: Option<String>,
+}
+
 #[cfg(test)]
 mod golden_tests {
     use super::*;
@@ -246,26 +392,40 @@ mod golden_tests {
     #[test]
     fn ownership_index_golden_round_trip() {
         let json = r#"{
-          "schema": "msvc-kit.ownership.v1",
+          "schema": "msvc-kit.ownership.v2",
           "entries": [
             {
               "path": "vc/tools/msvc/14.44/bin/hostx64/x64/cl.exe",
               "sha256": "abc",
               "kind": "file",
-              "owners": ["install-1", "install-2"]
+              "claims": [
+                {
+                  "install_id": "install-1",
+                  "package_ids": ["Microsoft.VC.14.44.Tools.HostX64.TargetX64"]
+                },
+                {
+                  "install_id": "install-2",
+                  "package_ids": ["Microsoft.VC.14.44.Tools.HostX64.TargetX64"]
+                }
+              ]
             },
             {
               "path": "windows kits/10/include/10.0.26100.0/um/windows.h",
               "sha256": null,
               "kind": "file",
-              "owners": ["install-1"]
+              "claims": [
+                { "install_id": "install-1", "package_ids": ["Windows.Kits.10"] }
+              ]
             }
           ]
         }"#;
         let index: OwnershipIndexDocument = serde_json::from_str(json).unwrap();
+        assert_eq!(index.schema, OWNERSHIP_INDEX_SCHEMA);
         assert_eq!(index.entries.len(), 2);
-        assert_eq!(index.entries[0].owners.len(), 2);
+        assert_eq!(index.entries[0].claims.len(), 2);
+        assert_eq!(index.entries[0].claims[1].install_id, "install-2");
         assert!(index.entries[1].sha256.is_none());
+        assert!(!index.entries[0].unresolved);
         let reencoded = serde_json::to_string(&index).unwrap();
         assert_eq!(
             index,
@@ -277,6 +437,34 @@ mod golden_tests {
                 .unwrap();
         value["extra"] = serde_json::Value::Bool(true);
         assert!(serde_json::from_value::<OwnershipIndexDocument>(value).is_err());
+    }
+
+    /// A v1 index (package IDs in `owners`) is not deserialized into the v2
+    /// model; it is only readable through the explicit migration reader.
+    #[test]
+    fn v1_ownership_index_is_not_deserialized_as_v2() {
+        let json = r#"{
+          "schema": "msvc-kit.ownership.v1",
+          "entries": [
+            {
+              "path": "vc/tools/msvc/14.44/bin/hostx64/x64/cl.exe",
+              "sha256": "abc",
+              "kind": "file",
+              "owners": ["Microsoft.VC.14.44.Tools.HostX64.TargetX64"]
+            }
+          ]
+        }"#;
+        let v1: OwnershipIndexDocumentV1 = serde_json::from_str(json).unwrap();
+        assert_eq!(v1.schema, OWNERSHIP_INDEX_SCHEMA_V1);
+        assert_eq!(v1.entries[0].owners.len(), 1);
+        assert_eq!(
+            v1.entries[0].owners[0],
+            "Microsoft.VC.14.44.Tools.HostX64.TargetX64"
+        );
+        // The v2 reader refuses a document with an `owners` field it does not
+        // know (deny_unknown_fields), so a v1 index can never be silently
+        // parsed as v2.
+        assert!(serde_json::from_str::<OwnershipIndexDocument>(json).is_err());
     }
 
     #[test]
