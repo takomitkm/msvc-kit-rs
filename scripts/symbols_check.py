@@ -637,7 +637,10 @@ def resolve_pdb_path(exe_path, cv, explicit):
     exe_dir = os.path.dirname(os.path.abspath(exe_path))
     if explicit is None:
         return os.path.join(exe_dir, recorded), recorded
-    staged = os.path.basename(explicit.replace("/", "\\"))
+    # Normalize both separators with ntpath: the RSDS path is Windows-native,
+    # but the verifier/manifest also run on Linux CI, where os.path.basename
+    # would treat a backslash as an ordinary character.
+    staged = ntpath.basename(explicit.replace("/", "\\"))
     if staged != recorded:
         raise ValueError(f"staged PDB filename {staged!r} != RSDS-recorded {recorded!r}")
     return explicit, recorded
