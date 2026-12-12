@@ -245,6 +245,13 @@ Limitations:
 | 20 | Staging extraction (MSI) | W | msiexec `TARGETDIR` path | Windows Installer writes by path | **Not anchorable** (external process) | Documented limitation; staged tree is enumerated and hashed through the secure root before commit |
 | 21 | Staging enumeration (`collect_files`) | U/W | `read_dir` + `is_dir`/`is_file` (follows links) | — | Enumerates through a junction; stages outside bytes | `SecureRoot::collect_files`: recursive no-follow handles, reparse entries refused |
 | 22 | Pruning removal (staging only) | U/W | `std::fs::remove_file` | deletes staged files | Parent swap | `SecureRoot::remove_file` + empty-parent cleanup anchored |
+| 23 | Uninstall: enumerate manifests | U/W | `read_dir` + `std::fs::read` | — | Reads through a planted junction | `SecureRoot::list_dir`/`classify_kind`/`read_file` through handles |
+| 24 | Uninstall: delete a recorded file | U/W | `symlink_metadata` + hash | `std::fs::remove_file` | File replaced between hash and delete → outside deleted | `remove_verified_hooked`: open+hash through handle; delete exactly that object (Windows disposition / Unix quarantine) |
+| 25 | Uninstall: retire manifest | U/W | `std::fs::remove_file` | `std::fs::remove_file` | Parent swap | `SecureRoot::remove_file` anchored |
+| 26 | Uninstall: remove empty dirs | U/W | `std::fs::remove_dir` | `std::fs::remove_dir` | Parent swap / follows nothing | `SecureRoot::remove_empty_dir` handle-relative, never recursive |
+| 27 | MSI workspace create | W | predictable name + `create_dir` | `std::fs::create_dir` | Pre-seeded/attacker-created entry reused | `tempfile` (exclusive, random) |
+| 28 | MSI workspace cleanup | W | `remove_dir_all` | `std::fs::remove_dir_all` | Follows a planted junction → deletes outside | `SecureRoot::remove_dir_all` on the anchored temp dir |
+| 29 | MSI source import (walk+read) | W | `read_dir` + `symlink_metadata` + `File::open` | — | Reads through a planted junction | `SecureRoot::list_dir`/`open_read` no-follow; reparse points refused |
 
 `U` = Unix, `W` = Windows.
 
@@ -320,6 +327,27 @@ Residual races: see §8.
 | Primitive: final reparse point refused | `classify_and_open_refuse_a_final_reparse_point` (unit) | U/W |
 | Primitive: recursive delete does not follow reparse children | `remove_dir_all_does_not_follow_reparse_children` (unit) | U/W |
 | Junction entry / `.msvc-kit` / `transactions` junction at begin | `transaction_begin_rejects_*` | U/W |
+| No-replace rename: existing destination refused, both files intact | `no_replace_rename_refuses_an_existing_destination`, `no_replace_rename_across_directories_refuses_an_existing_destination` | U |
+| No-replace rename: destination appears before the call | `no_replace_rename_fails_when_the_destination_appears_before_the_call` | U |
+| No-replace rename: replace semantics intact | `replacing_rename_replaces_the_destination` | U |
+| Cleanup: file modified after hashing | `removal_keeps_a_file_modified_after_hashing` | U/W |
+| Cleanup: file replaced by a symlink after hashing | `removal_keeps_a_file_replaced_by_a_symlink_after_hashing` | U/W (skip if symlinks unavailable) |
+| Cleanup: parent swapped after pin | `removal_is_anchored_when_a_parent_is_swapped_after_pin` | U/W (skip if reparse points unavailable) |
+| Cleanup: identical-bytes identity substitution | `removal_detects_identity_substitution_with_identical_bytes` | U/W |
+| Cleanup: missing / non-regular reporting | `removal_reports_missing_and_non_regular_entries` | U/W |
+| Cleanup: manifest path traversal | `clean_reports_manifest_path_traversal_without_touching_outside` | U/W |
+| Cleanup: symlinked manifest | `clean_reports_a_symlinked_manifest_without_following_it` | U/W (skip if symlinks unavailable) |
+| Cleanup: recorded path is a symlink | `clean_keeps_a_recorded_path_that_is_a_symlink` | U/W (skip if symlinks unavailable) |
+| Cleanup: safe empty-directory removal | `clean_removes_only_safe_empty_directories` | U/W |
+| Special file: FIFO at journal path | `journal_append_rejects_a_fifo` | U |
+| Special file: FIFO at lock path | `lock_file_rejects_a_fifo` | U |
+| Special file: directory/symlink at journal path | `journal_append_rejects_a_directory_and_a_symlink` | U |
+| Special file: device node | `journal_append_rejects_a_device_node_when_one_can_be_created` | U (skipped with reason if not privileged) |
+| Normal append/lock still works | `append_and_lock_still_work_for_regular_files` | U |
+| Windows HANDLE lifetime: metadata-failure error path | `open_child_file_releases_handle_when_metadata_inspection_fails` | W |
+| Windows HANDLE lifetime: reparse error path | `open_child_file_releases_handle_for_a_reparse_point` | W |
+| Windows HANDLE lifetime: modified-digest delete path | `remove_verified_releases_handle_on_modified` | W |
+| MSI workspace cleanup does not follow a junction | `workspace_cleanup_unlinks_reparse_children_without_following_them` | W |
 | Full lifecycle regression | `transaction_tests` (all) | U/W |
 
 Tests inject substitutions deterministically through the fault hook; no
@@ -359,16 +387,150 @@ where symlinks are always available to the test user).
    points and are refused.
 4. **Ancestors of the configured install root** are the caller's trust
    anchor; we validate the root itself and everything below it.
-5. **`maintenance::clean_installation` (manifest-driven uninstall)** still
-   removes recorded files with path-based `std::fs::remove_file` after
-   `symlink_metadata` checks. It is a separate user-initiated operation, not
-   part of transaction Create/Replace/rollback/recovery; it could be migrated
-   to `SecureRoot` in a follow-up. Its ownership-index update already goes
-   through `drop_owner_entries` → `SecureRoot`.
-6. **`src/install_into_vs`** copies an already-extracted toolchain into a VS
+5. **`src/install_into_vs`** copies an already-extracted toolchain into a VS
    installation using `std::fs::copy`/`create_dir_all`. It is outside the
    transaction subsystem and outside this audit's boundary; noted for
    completeness.
+
+## 8a. No-replace rename semantics
+
+`SecureRoot` distinguishes atomic replace from atomic no-replace rename on
+both platforms:
+
+| Platform | `replace = true` | `replace = false` |
+|---|---|---|
+| Linux / Android | `renameat` (atomic replace, never follows a final symlink) | `renameat2(..., RENAME_NOREPLACE)` (Linux ≥ 3.15) |
+| Apple | `renameat` | `renamex_np(..., RENAME_EXCL)` |
+| Redox | `renameat` | `renameat_with(..., RENAME_NOREPLACE)` |
+| Other Unix | `renameat` | **fail closed** — no atomic primitive, no `stat`+`renameat` fallback |
+| Windows | `NtSetInformationFile(FileRenameInformation, ReplaceIfExists=true)` | same with `ReplaceIfExists=false` |
+
+A no-replace rename never overwrites an existing destination: the kernel
+compares and inserts the destination entry in one operation, so a destination
+that appears between any preceding observation and the call makes the call
+fail with `EEXIST` (`STATUS_OBJECT_NAME_COLLISION`). A kernel or filesystem
+that reports the flag as unsupported (`EINVAL`/`ENOSYS`/`EOPNOTSUPP`) fails
+closed rather than degrading to a replacing rename. `write_file_atomic`
+(metadata: ownership index, installed manifest, recovery markers) uses the
+replacing path because a metadata update is always a full replacement of a
+regular file; it refuses to replace a directory, FIFO, device or reparse
+point.
+
+## 8b. Maintenance/cleanup security design
+
+`maintenance::clean_installation` (manifest-driven uninstall) is now
+handle-anchored:
+
+- The install root is opened through [`SecureRoot`]; every filesystem access
+  below it is root-relative and no-follow.
+- Installed manifests are enumerated and read through the secure layer (a
+  manifest that is a symlink/junction or not a regular file is reported and
+  never followed).
+- Each recorded file is opened through `SecureRoot::open_read`, hashed
+  through that handle, and handed to the new
+  `SecureRoot::remove_verified_hooked(relative, identity, sha256, hook)`.
+- **Identity-aware deletion.** The object that is deleted is the object whose
+  bytes were hashed:
+  - **Windows** opens the object itself with `DELETE` access, verifies the
+    tag, directory flag, digest and file id through that handle, then deletes
+    exactly that handle with `FileDispositionInformation`. A name substitution
+    after the open cannot redirect the delete.
+  - **Unix** (no delete-by-descriptor primitive) first atomically captures the
+    name into a private `.msvc-kit/clean-quarantine/` directory with a
+    no-replace rename (same filesystem, pinned parent), verifies the captured
+    object's digest and identity, and unlinks only that object. A modified,
+    substituted, non-regular or missing entry is restored to its original
+    name with a no-replace rename and reported as kept, never deleted. This is
+    why the no-replace rename primitive is mandatory: it is what allows a
+    failed verification to restore the captured entry without overwriting
+    whatever replaced it. Platforms without the primitive fail closed before
+    anything is moved.
+- Empty-directory cleanup is parent-handle-relative, deepest-first, and never
+  recursive; a directory that still contains an unrecorded file (or is a
+  shared parent) is left alone.
+- Modified files, unrecorded files, symlinks, directories and missing files
+  are kept and reported exactly as before; `--all`/component scoping,
+  manifest retirement and ownership-index update (`drop_owner_entries`) are
+  unchanged.
+
+The race tests at §7 for the transaction primitives extend to the cleanup
+boundary: see `maintenance::tests::*` (file replaced between hashing and
+deletion, parent directory swapped after pin, identical-bytes identity
+substitution, modified/missing/non-regular reporting) and
+`tests/maintenance_tests.rs` (path traversal, symlinked manifest, recorded
+path that is a symlink, safe empty-directory removal).
+
+## 8c. Journal and lock special-file protections
+
+The Unix append and lock paths previously used `O_NOFOLLOW` (which only
+rejects symlinks) but could open a FIFO or device node and append to it or
+"lock" it. Now:
+
+- Every file open goes through `open_file`, which sets `O_NOFOLLOW` **and**
+  `O_NONBLOCK`, so an unexpected FIFO fails fast instead of blocking the
+  open.
+- `open_file_append` and `open_lock_file` validate the **opened object** with
+  `fstat` and reject anything that is not a regular file (FIFO, socket,
+  device, directory). This is the authoritative check; `symlink_metadata`
+  before the open is not used as a substitute.
+- `write_file_atomic` refuses to replace a non-regular entry.
+- Windows rejects a directory through `FILE_NON_DIRECTORY_FILE` and a reparse
+  point through the tag check on the opened handle; a FIFO or device has no
+  meaning as a Windows file object and is covered by the same regular-file
+  validation when it exists.
+- Newly created files keep the intended permissions (`0o644` on Unix; the
+  Windows ACL is inherited from the parent directory).
+- Tests: FIFO at the journal path, FIFO at the lock path, directory and
+  symlink at the journal path, device node where privileges permit (skipped
+  with an explicit reason otherwise), and normal append/lock still working.
+
+## 8d. Windows HANDLE ownership strategy
+
+Every raw `HANDLE` returned by `NtCreateFile` or `CreateFileW` is wrapped
+immediately in one of two RAII owners:
+
+- `DirHandle` owns directory handles (used for the root and every walked
+  component); it is `Send + Sync` and closes exactly once in `Drop`.
+- `OwnedHandle` owns one file handle; `Drop` closes exactly once, and
+  ownership is only released through `into_raw` when a `std::fs::File` takes
+  over (or into a `DirHandle`).
+
+Every function that acquires a handle now does so before any fallible
+operation (`tag_of`, `standard_of`, `id_of`, the `NtSetInformationFile`
+calls), so an early return after acquisition releases the handle via `Drop`
+instead of leaking it. There is no remaining path that calls `CloseHandle` on
+a raw handle outside a `Drop` impl, and no handle is used after close
+(ownership transfer is explicit and the transferor is `mem::forget`-ed).
+`remove_verified` keeps the handle open for the whole hash+delete sequence so
+the delete targets the exact verified object. The native NT handle-relative
+design is preserved; no path-based Win32 API was introduced.
+
+## 8e. MSI workspace threat assumptions
+
+The MSI `msiexec` administrative extraction cannot be handle-anchored (it is
+an external process) and enforces the 260-character `MAX_PATH` limit, so the
+workspace lives under the user temp directory. It is **not** treated as
+trusted:
+
+- creation uses `tempfile` (exclusive, random name); a pre-existing entry is
+  never reused;
+- the temp directory is anchored with a [`SecureRoot`] handle held for the
+  workspace lifetime, and cleanup is handle-anchored: a reparse child is
+  unlinked (or refused), never traversed, so cleanup cannot delete an
+  unexpected directory;
+- the extracted tree is imported through its own [`SecureRoot`] anchor
+  (no-follow listing, handle-relative opens and reads); a reparse point
+  anywhere in the tree is refused and nothing is written through one;
+- every write into the install root is created relative to a pinned
+  destination parent handle, so a concurrent `%TEMP%` writer can make the
+  import fail closed but cannot redirect it into the install root.
+
+Residual assumption: another process running as the same user can write under
+`%TEMP%`. Such a process can substitute entries or make the import fail; it
+cannot escape the destination tree or make cleanup delete outside the
+workspace. A `%TEMP%` path longer than roughly 55 characters can still exceed
+`MAX_PATH`; the failure message includes the `Error 1304` line with the
+offending path.
 
 ## 9. Evidence and raw test results
 
@@ -450,11 +612,74 @@ A second review pass over the new abstraction and every unsafe block:
 | Handle lifetime | `DirHandle` owns its handle and closes it exactly once (Drop); child handles are independent of parents after open. No handle is used after close. |
 | Handle/path confusion | All secure APIs take root-relative paths and refuse absolute/`..` components; no API re-resolves a path after opening a handle. |
 | Cross-volume rename | The backup directory is under the root, so it is same-volume. A cross-volume rename fails with `EXDEV`/`STATUS_NOT_SAME_DEVICE` and is reported, never silently copy+deleted. |
+| No-replace rename | Linux/Android `renameat2(RENAME_NOREPLACE)`, Apple `renamex_np(RENAME_EXCL)`, Redox `RENAME_NOREPLACE`, Windows `ReplaceIfExists=false`; other Unix targets fail closed. Never implemented as `stat`+`renameat`. Unsupported flag (`EINVAL`/`ENOSYS`/`EOPNOTSUPP`) fails closed. |
+| Uninstall identity-safe deletion | Windows deletes the verified handle via `FileDispositionInformation`; Unix captures into `.msvc-kit/clean-quarantine` atomically, verifies, then unlinks only the captured object and restores a failed verification with a no-replace rename. Never `open -> hash -> close -> path-remove`. |
+| Special-file rejection | Journal/lock/manifest/marker appends and opens validate the *opened object* (`fstat` on Unix; tag + directory flag + `FILE_NON_DIRECTORY_FILE` on Windows) and reject FIFOs, sockets, devices and directories; `O_NONBLOCK` prevents a FIFO from blocking the open. `symlink_metadata` is never used as the validation. |
+| Windows HANDLE lifetime | Every acquired handle is wrapped in `DirHandle`/`OwnedHandle` before any fallible call; `Drop` closes exactly once. No raw `CloseHandle` outside a `Drop` impl; no use-after-close; ownership transfer is explicit `into_raw`. |
 | Cleanup escaping the root | `remove_dir_all` walks levels through handles, refuses a reparse-point tree root, and unlinks (never recurses into) reparse children. |
 | Rollback escaping the root | Restores use `rename_verified` (pinned parents + source identity) or read+`write_file_atomic`; deletes use `remove_file`. Journal paths are validated as normal components. |
 | Recovery escaping the root | Enumerates the transaction directory through the secure root; refuses non-directory/reparse entries; cleans with secure recursive delete. |
 | Windows reparse edges | Junctions, symlinks and mount points all carry a non-zero reparse tag; tag checks are performed on the opened handle, never by `GetFileAttributes`. Directory-typed reparse points are opened with `FILE_DIRECTORY_FILE` retry and still tag-checked. `FILE_FLAG_OPEN_REPARSE_POINT` is never assumed to protect intermediate components; `NtCreateFile` `RootDirectory` is used per component. |
 | Unix mount points | A bind mount requires privilege (out of scope); the component walk does not follow symlinks. Cross-device components are not silently traversed because opens are relative to the parent handle (a mount point is a real directory object; it requires privileges to create). |
 | Unsafe Rust soundness | Unsafe is confined to `secure_fs/windows.rs`: FFI calls with documented invariants, buffer allocations aligned for the structures they receive, `read_unaligned` for kernel-returned records, and handle ownership transferred to `std::fs::File` exactly once. Unix backend uses safe `rustix` wrappers. |
-| Fallback paths | None: `unsupported.rs` fails closed; no path-based `std::fs` mutations remain in the transaction/extraction flows. |
+| Fallback paths | None: `unsupported.rs` fails closed; no path-based `std::fs` mutations remain in the transaction, extraction, maintenance and MSI-import flows. |
 | False `Committed` state | `verify_visible` compares object identity after every create/replace; a mismatch fails the commit before the marker is written. |
+
+## 11. Cross-platform behavior matrix
+
+`SecureRoot` public operations and their documented Unix / Windows semantics
+(the leaf operation is always applied relative to a pinned parent handle, with
+no-follow on every component and reparse points refused):
+
+| Operation | Unix | Windows |
+|---|---|---|
+| Create file | `openat(O_CREAT\|O_EXCL\|O_NOFOLLOW)` | `NtCreateFile(FILE_CREATE)` (collision = error) |
+| Create directory | `mkdirat` + `openat(O_DIRECTORY\|O_NOFOLLOW)` | `NtCreateFile(FILE_CREATE, FILE_DIRECTORY_FILE)` |
+| Replace file | `openat(O_CREAT\|O_TRUNC\|O_NOFOLLOW)` then fstat-validate | `NtCreateFile(FILE_OPEN)` + truncate the opened handle (reparse refused) |
+| Rename with replacement | `renameat` | `NtSetInformationFile(FileRenameInformation, ReplaceIfExists=true)` |
+| Rename without replacement | `renameat2(RENAME_NOREPLACE)` / `renamex_np(RENAME_EXCL)` / `RENAME_NOREPLACE`; other Unix fails closed | `NtSetInformationFile(..., ReplaceIfExists=false)` |
+| Read file | `openat(O_RDONLY\|O_NOFOLLOW)` + fstat regular check | `NtCreateFile(FILE_OPEN)` + tag/directory check |
+| Append file | `openat(O_WRONLY\|O_APPEND\|O_NOFOLLOW)` + fstat regular check | `NtCreateFile(FILE_OPEN_IF, FILE_APPEND_DATA)` + tag/directory check |
+| Delete file / reparse | `unlinkat` | `NtSetInformationFile(FileDispositionInformation)` on the opened object |
+| Delete verified (identity-safe) | capture to `.msvc-kit/clean-quarantine` + verify + unlink + restore-on-fail | open with DELETE + verify through handle + disposition delete |
+| Delete empty directory | `unlinkat(AT_REMOVEDIR)` | disposition delete on the directory handle |
+| Enumerate directory | `Dir::read_from` + `statat(AT_SYMLINK_NOFOLLOW)` per entry | `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)` |
+| Read file identity | `statat(AT_SYMLINK_NOFOLLOW)` (device+inode) | `GetFileInformationByHandleEx(FileIdInfo)` (volume serial + file id) |
+| Verify identity before deletion | captured identity compared before unlink | id compared through the open handle before disposition delete |
+
+Behavioral equivalence notes:
+
+- File identity is `(st_dev, st_ino)` on Unix and `(VolumeSerialNumber,
+  FileId)` on Windows; both are captured through an open handle, so a path
+  substitution cannot change what was verified.
+- Delete-verified is the one operation with a platform-specific shape
+  (Windows has delete-by-handle; Unix captures-then-unlinks). Both delete the
+  exact object whose contents were hashed; neither deletes a name resolution
+  performed after hashing.
+- No-replace rename is atomic on Linux/Android/Apple/Redox/Windows and fails
+  closed on every other Unix target.
+- There is no silent fallback to a path-based filesystem API on any platform:
+  `unsupported.rs` returns an explicit error for every operation.
+
+## 12. Known limitations and explicitly unsupported cases
+
+| Case | Status |
+|---|---|
+| MSI `msiexec` administrative extraction (external process) | Partially mitigated (§8e): writes to a short temp workspace that is not treated as trusted; import is handle-anchored; cleanup is handle-anchored. The msiexec write itself is by path and cannot be intercepted. |
+| `%TEMP%` same-user concurrent writer | Residual race: can substitute entries or make the import fail; cannot redirect into the install root or make cleanup delete outside the workspace. |
+| Unix target without `RENAME_NOREPLACE`/`RENAME_EXCL` | Unsupported / fail-closed: identity-checked deletion and no-replace rename refuse rather than fall back to `renameat`. |
+| File-content substitution inside the root | Not prevented; detected by hashes and reported (ownership/clean/verify). |
+| Privileged attackers (root/Administrator, mount privileges, kernel/filesystem compromise) | Out of scope. |
+| Ancestors of the configured install root | Trust anchor chosen by the caller; validated at `SecureRoot::open`. |
+| `src/install_into_vs` (copies into a VS installation by path) | Non-mutating w.r.t. the transaction boundary; outside the audit scope. |
+
+## 13. Implementation / tested status
+
+| Area | Status |
+|---|---|
+| Unix no-replace rename | Implemented and tested (Linux native; Apple/Redox compiled by the cfg, not run here). |
+| Manifest-driven cleanup | Implemented and tested (Linux native; Windows identity-delete exercised by CI `windows-latest`). |
+| Journal/lock special-file rejection | Implemented and tested (Linux native; Windows covered by the regular-file/tag validation and CI). |
+| Windows HANDLE ownership | Implemented; RAII-audited by inspection + lifetime tests (Windows-only, run on CI `windows-latest`). |
+| MSI workspace | Implemented; threat assumptions documented (§8e); Windows-only tests run on CI. |
+| Cross-platform matrix | Documented (§11); equivalence holds on both backends with the delete-verified shape difference noted. |

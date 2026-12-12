@@ -189,10 +189,9 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
             }
         }
         // Retire this manifest and drop the selection's ownership entries.
-        if let Some(_) = secure.classify_kind(&manifest_relative)? {
+        if secure.classify_kind(&manifest_relative)?.is_some() {
             match secure.remove_file(&manifest_relative) {
-                Ok(()) => report.manifests_removed.push(
-                    manifest_relative
+                Ok(()) => report.manifests_removed.push(                    manifest_relative
                         .file_stem()
                         .and_then(|stem| stem.to_str())
                         .unwrap_or_default()
