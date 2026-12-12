@@ -20,6 +20,109 @@ env:
   CARGO_NET_RETRY: "10"
 
 jobs:
+  # Temporary evidence job for PR 222 detached PDB hardening. Removed before delivery.
+  pdb-evidence:
+    name: PDB Evidence (Windows MSVC Release)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Setup vx
+        uses: loonghao/vx@v0.9.37
+        with:
+          version: '0.9.37'
+          setup: 'false'
+          tools: ''
+          cache: false
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup MSVC Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Fix MSVC linker (remove Git's link.exe)
+        run: Remove-Item 'C:\Program Files\Git\usr\bin\link.exe' -Force -ErrorAction SilentlyContinue
+        shell: pwsh
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build detached PDB configuration
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: '2'
+          CARGO_PROFILE_RELEASE_STRIP: 'none'
+          CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: 'packed'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          vx setup
+          vx cargo build --locked --release --manifest-path (Join-Path $pwd 'Cargo.toml')
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed: $LASTEXITCODE" }
+
+      - name: Verify and collect symbol evidence
+        shell: pwsh
+        env:
+          EVIDENCE_TAG: v0.0.0-evidence
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $exe = 'target/release/msvc-kit.exe'
+          python scripts/symbols_check.py --exe $exe --json symbol-evidence.json
+          if ($LASTEXITCODE -ne 0) { throw "symbols_check failed: $LASTEXITCODE" }
+          $report = Get-Content symbol-evidence.json -Raw -Encoding utf8 | ConvertFrom-Json
+          $pdb = $report.pdb
+          $pdbName = $report.expected_pdb_name
+          $stage = Join-Path $pwd 'symbol-evidence-stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'scripts/symbols_README.md' (Join-Path $stage 'README.md')
+          Copy-Item $pdb (Join-Path $stage $pdbName)
+          rustc -Vv | Out-File -FilePath rustc-version.txt -Encoding utf8
+          python scripts/symbols_manifest.py --exe $exe --pdb $pdb `
+            --tag $env:EVIDENCE_TAG --sha (git rev-parse HEAD) `
+            --target x86_64-pc-windows-msvc --rustc rustc-version.txt `
+            --output (Join-Path $stage 'SYMBOLS-MANIFEST.json')
+          if ($LASTEXITCODE -ne 0) { throw "symbols_manifest failed: $LASTEXITCODE" }
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath 'symbol-evidence.zip'
+          $exeHash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          $pdbHash = (Get-FileHash $pdb -Algorithm SHA256).Hash
+          $diag = $report.diagnostic
+          $mapping = $diag.verified_source_line_mapping
+          @(
+            "exe=$exe",
+            "exe_size=$((Get-Item $exe).Length)",
+            "exe_sha256=$exeHash",
+            "pdb=$pdb",
+            "pdb_size=$((Get-Item $pdb).Length)",
+            "pdb_sha256=$pdbHash",
+            "rsds_guid=$($report.exe_identity.guid)",
+            "rsds_age=$($report.exe_identity.age)",
+            "pdb_guid=$($report.pdb_identity.guid)",
+            "pdb_age=$($report.pdb_identity.age)",
+            "tpi_records=$($report.tpi_records)",
+            "module_count=$($diag.module_count)",
+            "modules_with_symbols=$($diag.modules_with_symbols)",
+            "function_symbols=$($diag.function_symbols)",
+            "verified_function=$($mapping.function)",
+            "verified_source=$($mapping.source)",
+            "verified_line=$($mapping.line)"
+          ) | Set-Content -Path symbol-evidence-summary.txt -Encoding utf8
+          Get-Content symbol-evidence-summary.txt
+          Get-Content (Join-Path $stage 'SYMBOLS-MANIFEST.json')
+
+      - name: Upload symbol evidence
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr222-symbol-evidence
+          path: |
+            symbol-evidence.json
+            symbol-evidence-summary.txt
+            symbol-evidence.zip
+          if-no-files-found: error
+
   # Rust tests and checks
   rust-tests:
     name: Rust Tests
