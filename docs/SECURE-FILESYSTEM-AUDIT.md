@@ -557,16 +557,21 @@ rather than papered over.
 Per-target summary from the full run (all `test result: ok`):
 
 ```
-All 33 test targets passed with 0 failures (the largest target reports 276
-tests; two tests in one target are pre-existing `#[ignore]` entries), and all
-23 doc-tests passed. Representative per-target results:
+All 33 test targets passed with 0 failures: the library unit tests report 294
+passed (up from 276 — the 18 new secure-filesystem and maintenance unit tests
+are included), and every integration target is green. Two tests in one target
+(`manifest_preview_cache_dir_tests`) and four in `e2e_tests` are pre-existing
+`#[ignore]` entries. All 23 doc-tests passed. Representative per-target
+results:
 
 ```
 transaction_tests:        45 passed, 0 failed
 installer_safety_tests:   24 passed, 0 failed
+maintenance_tests:        12 passed, 0 failed
 plan_tests:               11 passed, 0 failed
 unit_tests:                5 passed, 0 failed
-integration_test:        276 passed, 0 failed
+integration_test:          5 passed, 0 failed
+lib (unittests):         294 passed, 0 failed
 ```
 ```
 
