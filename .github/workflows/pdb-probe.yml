@@ -75,6 +75,7 @@ jobs:
           $rc = $LASTEXITCODE
           Write-Host "BASELINE symbols_check exit=$rc (expect 3 = pdb_stub)"
           if ($rc -ne 3) { throw "expected baseline PDB to be rejected as stub (exit 3), got $rc" }
+          exit 0  # GitHub's pwsh wrapper otherwise exits with the native $LASTEXITCODE
 
       # ---- Proposed arm: current HEAD profile (debug=2, strip=false) --------
       - name: Build with PROPOSED release profile
@@ -93,6 +94,7 @@ jobs:
           $rc = $LASTEXITCODE
           Write-Host "PROPOSED symbols_check exit=$rc (expect 0 = ok)"
           if ($rc -ne 0) { throw "proposed PDB failed verification (exit $rc)" }
+          exit 0
 
       # ---- Exercise the exact release staging block --------------------------
       - name: Stage symbols exactly as release.yml will
