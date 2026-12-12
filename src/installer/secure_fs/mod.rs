@@ -491,11 +491,8 @@ impl SecureRoot {
                 other => Err(other),
             };
         }
-        let captured_kind = imp::classify(
-            quarantine.handle(self),
-            &quarantine.leaf,
-            &item_relative,
-        )?;
+        let captured_kind =
+            imp::classify(quarantine.handle(self), &quarantine.leaf, &item_relative)?;
         let Some(captured_kind) = captured_kind else {
             return Err(MsvcKitError::Other(format!(
                 "Refusing to delete {:?}: the captured entry vanished from the quarantine \
@@ -506,12 +503,9 @@ impl SecureRoot {
         if captured_kind != EntryKind::File {
             return self.restore_captured(parent, relative, &quarantine, &run_relative);
         }
-        let mut captured = imp::open_file_read(
-            quarantine.handle(self),
-            &quarantine.leaf,
-            &item_relative,
-        )?
-        .ok_or_else(|| missing(&item_relative))?;
+        let mut captured =
+            imp::open_file_read(quarantine.handle(self), &quarantine.leaf, &item_relative)?
+                .ok_or_else(|| missing(&item_relative))?;
         let actual = captured.hash()?;
         let identity = captured.id;
         if !actual.eq_ignore_ascii_case(expected_sha256) {

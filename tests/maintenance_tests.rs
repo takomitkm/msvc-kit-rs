@@ -256,7 +256,11 @@ fn write_manifest(root: &Path, name: &str, files: serde_json::Value) {
         },
         "payloads": []
     });
-    std::fs::write(dir.join(name), serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+    std::fs::write(
+        dir.join(name),
+        serde_json::to_vec_pretty(&document).unwrap(),
+    )
+    .unwrap();
 }
 
 fn manifest_entry(path: &str, bytes: &[u8]) -> serde_json::Value {

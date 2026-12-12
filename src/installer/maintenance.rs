@@ -86,15 +86,18 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
     // through the anchored root, not re-resolved by path.
     let _lock = crate::toolchain_lock::lock_installation_secure(root, &secure)?;
 
-    let manifests_relative =
-        Path::new(".msvc-kit").join(transaction::INSTALLED_MANIFESTS_DIR);
+    let manifests_relative = Path::new(".msvc-kit").join(transaction::INSTALLED_MANIFESTS_DIR);
     let mut manifests: Vec<(PathBuf, InstalledManifest)> = Vec::new();
     match secure.classify_kind(&manifests_relative)? {
         None => return Ok(report),
         Some(EntryKind::Dir) => {
             for (name, kind) in secure.list_dir(&manifests_relative)? {
                 let relative = manifests_relative.join(&name);
-                if relative.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                if relative
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    != Some("json")
+                {
                     continue;
                 }
                 let display = root.join(&relative).display().to_string();
@@ -107,14 +110,12 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
                     continue;
                 }
                 match secure.read_file(&relative) {
-                    Ok(Some(bytes)) => {
-                        match serde_json::from_slice::<InstalledManifest>(&bytes) {
-                            Ok(manifest) => manifests.push((relative, manifest)),
-                            Err(_) => report
-                                .errors
-                                .push(format!("unreadable installed manifest: {display}")),
-                        }
-                    }
+                    Ok(Some(bytes)) => match serde_json::from_slice::<InstalledManifest>(&bytes) {
+                        Ok(manifest) => manifests.push((relative, manifest)),
+                        Err(_) => report
+                            .errors
+                            .push(format!("unreadable installed manifest: {display}")),
+                    },
                     Ok(None) => report
                         .errors
                         .push(format!("unreadable installed manifest: {display}")),
@@ -188,8 +189,8 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
             }
         }
         // Retire this manifest and drop the selection's ownership entries.
-        match secure.classify_kind(&manifest_relative)? {
-            Some(_) => match secure.remove_file(&manifest_relative) {
+        if let Some(_) = secure.classify_kind(&manifest_relative)? {
+            match secure.remove_file(&manifest_relative) {
                 Ok(()) => report.manifests_removed.push(
                     manifest_relative
                         .file_stem()
@@ -200,8 +201,7 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
                 Err(error) => report
                     .errors
                     .push(format!("failed to remove manifest: {error}")),
-            },
-            None => {}
+            }
         }
         transaction::drop_owner_entries(root, &manifest.install_id)?;
     }
@@ -700,7 +700,10 @@ mod tests {
                 .unwrap(),
             VerifiedRemoval::NotRegular
         );
-        assert!(root.join("directory").is_dir(), "the directory must survive");
+        assert!(
+            root.join("directory").is_dir(),
+            "the directory must survive"
+        );
     }
 
     #[test]
@@ -729,4 +732,3 @@ mod tests {
         );
     }
 }
-

@@ -105,11 +105,7 @@ fn create_workspace() -> Result<Workspace> {
             ))
         })?
         .to_os_string();
-    Ok(Workspace {
-        parent,
-        name,
-        path,
-    })
+    Ok(Workspace { parent, name, path })
 }
 
 /// Extract one MSI payload into a short temp workspace, then import the tree

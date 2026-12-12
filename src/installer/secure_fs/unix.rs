@@ -599,7 +599,9 @@ mod tests {
             assert!(error.to_string().contains("already exists"), "{error}");
         } else {
             assert!(
-                error.to_string().contains("not implemented for this Unix target"),
+                error
+                    .to_string()
+                    .contains("not implemented for this Unix target"),
                 "{error}"
             );
         }
@@ -650,8 +652,18 @@ mod tests {
         std::fs::write(guard.path().join("from").join("file"), b"new").unwrap();
         std::fs::write(guard.path().join("to").join("file"), b"old").unwrap();
 
-        let from = open_dir_required(&open_root(guard.path()).unwrap(), &OsString::from("from"), Path::new("from")).unwrap();
-        let to = open_dir_required(&open_root(guard.path()).unwrap(), &OsString::from("to"), Path::new("to")).unwrap();
+        let from = open_dir_required(
+            &open_root(guard.path()).unwrap(),
+            &OsString::from("from"),
+            Path::new("from"),
+        )
+        .unwrap();
+        let to = open_dir_required(
+            &open_root(guard.path()).unwrap(),
+            &OsString::from("to"),
+            Path::new("to"),
+        )
+        .unwrap();
         let error = rename_child(
             &from,
             &OsString::from("file"),
@@ -701,7 +713,9 @@ mod tests {
             assert!(error.to_string().contains("already exists"), "{error}");
         } else {
             assert!(
-                error.to_string().contains("not implemented for this Unix target"),
+                error
+                    .to_string()
+                    .contains("not implemented for this Unix target"),
                 "{error}"
             );
         }
@@ -737,9 +751,7 @@ mod tests {
         let _reader = rustix::fs::openat(
             rustix::fs::CWD,
             fifo.as_path(),
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::NONBLOCK
-                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )
         .expect("open FIFO reader");
@@ -800,8 +812,12 @@ mod tests {
 
         let guard = tempfile::tempdir().unwrap();
         let secure = SecureRoot::open(guard.path()).unwrap();
-        secure.append_file(Path::new("journal.jsonl"), b"one\n").unwrap();
-        secure.append_file(Path::new("journal.jsonl"), b"two\n").unwrap();
+        secure
+            .append_file(Path::new("journal.jsonl"), b"one\n")
+            .unwrap();
+        secure
+            .append_file(Path::new("journal.jsonl"), b"two\n")
+            .unwrap();
         assert_eq!(
             std::fs::read(guard.path().join("journal.jsonl")).unwrap(),
             b"one\ntwo\n"
