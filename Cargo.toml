@@ -100,5 +100,12 @@ mockito = "1.7"
 
 [profile.release]
 lto = true
-strip = true
 opt-level = "z"
+# Emit a complete, separately usable PDB on Windows MSVC. `debug = 2` requests
+# full debug info, `strip = false` prevents Cargo/rustc from discarding it, and
+# `split-debuginfo = "packed"` is the Windows-MSVC default that packages debug
+# info into a PDB beside the EXE rather than inside it. The release job verifies
+# the PDB matches the EXE and publishes it as a separate asset.
+debug = 2
+strip = false
+split-debuginfo = "packed"
