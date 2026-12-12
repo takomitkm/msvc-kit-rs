@@ -572,8 +572,16 @@ impl SecureRoot {
             let item_relative = run_relative.join(QUARANTINE_ITEM_NAME);
             let has_marker = self.classify(&marker_relative)?.is_some();
             let has_item = self.classify(&item_relative)?.is_some();
+            // Validate every marker (schema + original path safety) before any
+            // branch, including marker-only cleanup: a tampered marker must
+            // never be silently accepted, even when there is no item to restore.
+            let marker = if has_marker {
+                Some(self.read_quarantine_marker(&run_relative)?)
+            } else {
+                None
+            };
             if has_marker && has_item {
-                let marker = self.read_quarantine_marker(&run_relative)?;
+                let marker = marker.expect("checked above");
                 let item = self
                     .walk_parent(&item_relative, false)?
                     .ok_or_else(|| missing(&item_relative))?;
@@ -660,6 +668,21 @@ impl SecureRoot {
             return Err(MsvcKitError::Other(format!(
                 "Refusing to restore quarantine entry with unknown schema {:?}",
                 marker.schema
+            )));
+        }
+        // A marker is on-disk data: validate its original path before using it
+        // as a restoration destination. Reject absolute paths, parent
+        // traversal, and any non-normal root-relative component. The actual
+        // restore also walks every component no-follow with a fresh handle.
+        let original = PathBuf::from(&marker.original);
+        if original.is_absolute()
+            || original
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(MsvcKitError::Other(format!(
+                "Refusing to restore quarantine entry with an unsafe original path {:?}",
+                marker.original
             )));
         }
         Ok(marker)
@@ -913,10 +936,14 @@ impl<'a> QuarantineGuard<'a> {
         // Write-ahead marker: the original path and the verified digest are
         // recorded BEFORE the rename, so a crash between marker and rename
         // (marker only) is cleaned by recovery, and a crash after the rename
-        // (marker + item) is restored by recovery.
+        // (marker + item) is restored by recovery. The path spelling MUST be
+        // preserved exactly: Unix filesystems are case-sensitive and recovery
+        // needs the real path (a lowercased marker would restore `cl.exe` to
+        // `cl.exe` under lowercased directories, or fail entirely). Ownership
+        // keys are canonicalized separately — never reuse that key here.
         let marker = QuarantineMarker {
             schema: QUARANTINE_MARKER_SCHEMA.to_string(),
-            original: original.to_string_lossy().replace('\\', "/").to_lowercase(),
+            original: original.to_string_lossy().replace('\\', "/"),
             expected_sha256: expected_sha256.to_string(),
             recorded_at: chrono::Utc::now(),
         };
@@ -1473,5 +1500,109 @@ mod tests {
                 .is_some(),
             "the recovery marker must remain so the object stays recoverable"
         );
+    }
+
+    /// A quarantine marker must preserve the exact root-relative path spelling
+    /// (Unix is case-sensitive). A capture from a mixed-case path must restore
+    /// to that exact path, never a lowercased duplicate, and the marker/run
+    /// directory must be cleaned up.
+    #[cfg(not(windows))]
+    #[test]
+    fn recover_quarantine_preserves_mixed_case_original_path() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().join("root");
+        let mixed = "VC/Tools/MSVC/14.44/bin/Hostx64/cl.exe";
+        let mixed_path = Path::new(mixed);
+        std::fs::create_dir_all(root.join(mixed_path.parent().unwrap())).unwrap();
+        std::fs::write(root.join(mixed_path), b"payload").unwrap();
+
+        let secure = SecureRoot::open(&root).unwrap();
+        secure.ensure_dir(Path::new(".msvc-kit")).unwrap();
+        let base = Path::new(".msvc-kit").join(transaction::CLEAN_QUARANTINE_DIR);
+        secure.ensure_dir(&base).unwrap();
+        let run = base.join("run-0001");
+        secure.ensure_dir(&run).unwrap();
+        let marker = QuarantineMarker {
+            schema: QUARANTINE_MARKER_SCHEMA.to_string(),
+            original: mixed.to_string(),
+            expected_sha256: "0000".to_string(),
+            recorded_at: chrono::Utc::now(),
+        };
+        secure
+            .write_file_atomic(
+                &run.join(QUARANTINE_MARKER_NAME),
+                &serde_json::to_vec_pretty(&marker).unwrap(),
+            )
+            .unwrap();
+        let file_parent = secure.walk_parent(mixed_path, false).unwrap().unwrap();
+        let item_parent = secure
+            .walk_parent(&run.join(QUARANTINE_ITEM_NAME), true)
+            .unwrap()
+            .unwrap();
+        imp::rename_child(
+            file_parent.handle(&secure),
+            &file_parent.leaf,
+            item_parent.handle(&secure),
+            &item_parent.leaf,
+            false,
+            mixed_path,
+        )
+        .unwrap();
+        assert!(!root.join(mixed_path).exists(), "captured");
+
+        secure.recover_quarantine().unwrap();
+        assert_eq!(
+            std::fs::read(root.join(mixed_path)).unwrap(),
+            b"payload",
+            "must restore to the exact mixed-case path"
+        );
+        let lower = mixed.to_lowercase();
+        assert_ne!(lower, mixed, "test path must be genuinely mixed-case");
+        assert!(
+            !root.join(lower).exists(),
+            "no lowercased duplicate path may be created"
+        );
+        assert!(
+            secure.list_dir(&base).is_err() || secure.list_dir(&base).unwrap().is_empty(),
+            "quarantine run directory must be cleaned up"
+        );
+    }
+
+    /// A marker whose original path escapes the root or uses a non-normal
+    /// component is refused — a tampered marker must never redirect recovery.
+    #[cfg(not(windows))]
+    #[test]
+    fn recover_quarantine_rejects_unsafe_marker_path() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let secure = SecureRoot::open(&root).unwrap();
+        secure.ensure_dir(Path::new(".msvc-kit")).unwrap();
+        let base = Path::new(".msvc-kit").join(transaction::CLEAN_QUARANTINE_DIR);
+        secure.ensure_dir(&base).unwrap();
+
+        for unsafe_path in ["../escape.txt", "/abs/path.txt", "dir/../x.txt"] {
+            let run = base.join(format!("run-{}", unsafe_path.len()));
+            secure.ensure_dir(&run).unwrap();
+            let marker = QuarantineMarker {
+                schema: QUARANTINE_MARKER_SCHEMA.to_string(),
+                original: unsafe_path.to_string(),
+                expected_sha256: "0000".to_string(),
+                recorded_at: chrono::Utc::now(),
+            };
+            secure
+                .write_file_atomic(
+                    &run.join(QUARANTINE_MARKER_NAME),
+                    &serde_json::to_vec_pretty(&marker).unwrap(),
+                )
+                .unwrap();
+            // No item is present: recovery reads the marker before deciding,
+            // so the unsafe path is rejected instead of the run being cleaned.
+            let err = secure.recover_quarantine().unwrap_err();
+            assert!(
+                err.to_string().contains("unsafe original path"),
+                "unsafe marker must be rejected: {err}"
+            );
+        }
     }
 }

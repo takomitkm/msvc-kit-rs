@@ -214,9 +214,17 @@ pub async fn clean_installation_hooked(
     #[cfg(not(windows))]
     secure.recover_quarantine()?;
 
-    // Load (and in-memory migrate) the ownership index once for the whole
-    // run. This is the authoritative shared-file record.
+    // Load (and in-memory reconstruct/migrate) the ownership index once for
+    // the whole run. This is the authoritative shared-file record.
     let mut ownership = transaction::load_ownership_secure(&secure)?;
+    // A missing/legacy index was rebuilt above. Clean is a mutating maintenance
+    // operation, so make that reconstruction durable BEFORE any early return:
+    // leaving only the in-memory copy would re-reconstruct on every run and,
+    // worse, a crash could lose ownership evidence. Atomic write; if it fails,
+    // the clean fails closed (no deletion based on unpersisted ownership).
+    if !transaction::ownership_index_is_v2(&secure)? {
+        transaction::persist_ownership_secure(&secure, &ownership)?;
+    }
 
     let manifests_relative = Path::new(".msvc-kit").join(transaction::INSTALLED_MANIFESTS_DIR);
     let mut manifests: Vec<(PathBuf, InstalledManifest)> = Vec::new();
@@ -288,25 +296,39 @@ pub async fn clean_installation_hooked(
         );
         match resolved {
             Ok(resolved) => {
+                // Persist claim updates on EVERY branch that changed them —
+                // including a partial clean with an operational failure. The
+                // cleanup journal is already durable (clean_one_manifest wrote
+                // it before returning), so the ownership index must reach disk
+                // with it; otherwise a crash would leave the journal describing
+                // drops that were never committed, or re-delete on retry.
+                // Over-retention is safe; an unpersisted drop is not.
                 if resolved.claims_dropped {
-                    ownership_dirty = true;
-                }
-                // The manifest may be retired only after the ownership index
-                // is persisted, so an index write failure prevents a false
-                // successful uninstall.
-                if resolved.ready_to_retire && !resolved.had_failure {
                     if let Err(error) = faults
                         .fire(&faults.before_ownership_write)
                         .and_then(|_| transaction::persist_ownership_secure(&secure, &ownership))
                     {
+                        // Record the un-committed claim drops on the journal
+                        // (over-retention on disk is the safe direction; this
+                        // only makes the inconsistency diagnosable on retry).
                         report.errors.push(format!(
                             "failed to persist ownership index after cleaning {install_id}: {error}"
                         ));
+                        let _ = transaction::mark_cleanup_ownership_uncommitted(
+                            &secure,
+                            &install_id,
+                            &error.to_string(),
+                        );
                         report.incomplete.push(install_id);
                         ownership_dirty = false;
                         continue;
                     }
                     ownership_dirty = false;
+                }
+                // The manifest may be retired only after the ownership index
+                // is persisted, so an index write failure prevents a false
+                // successful uninstall.
+                if resolved.ready_to_retire && !resolved.had_failure {
                     if let Err(error) = faults.fire(&faults.before_manifest_retirement) {
                         report
                             .errors

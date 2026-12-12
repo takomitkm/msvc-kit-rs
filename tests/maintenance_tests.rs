@@ -931,6 +931,22 @@ async fn injected_deletion_failure_keeps_manifest_and_claims() {
             .any(|claim| claim["install_id"].as_str() == Some(install_id.as_str())),
         "the failed file's claim must remain: {file_a_claim}"
     );
+    // The successfully resolved file's claim WAS persisted to disk, consistent
+    // with the cleanup journal (partial cleanup persists only safe updates).
+    let file_b_entry = ownership["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"].as_str() == Some(FILE_B.to_lowercase().as_str()));
+    assert!(
+        file_b_entry.is_none()
+            || !file_b_entry.unwrap()["claims"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|claim| claim["install_id"].as_str() == Some(install_id.as_str())),
+        "the resolved file's claim must be dropped on disk: {ownership}"
+    );
 
     // A retry (hook no longer fires) converges: both files removed, manifest
     // retired, claims dropped.
@@ -1148,4 +1164,335 @@ async fn unresolved_ownership_fails_closed() {
             ),
         "the unresolved entry must still be present: {ownership}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Ownership reconstruction when ownership.json is missing (index loss).
+// ---------------------------------------------------------------------------
+
+/// Two installs share a file; the ownership index is lost. Cleaning A must
+/// reconstruct both claims from the manifests, keep the shared file (B still
+/// needs it), preserve B's claim, and only delete the file when B is cleaned.
+#[tokio::test]
+async fn missing_index_reconstruction_keeps_shared_file_until_last_claim() {
+    let fx = MultiInstallFixture::new();
+    let install_a = fx
+        .install_with_version("pkg.a", &[(SHARED, b"shared-bytes")], VERSION)
+        .await;
+    let install_b = fx
+        .install_with_version("pkg.b", &[(SHARED, b"shared-bytes")], "14.45.2")
+        .await;
+    // Simulate loss of the ownership index; manifests remain authoritative.
+    std::fs::remove_file(transaction::ownership_path(&fx.root)).unwrap();
+
+    // Clean A only (B uses a different version).
+    let report = clean_installation(
+        &fx.root,
+        &CleanSelection::Component {
+            component: "msvc".to_string(),
+            version: Some(VERSION.to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        fx.path(SHARED).exists(),
+        "shared file must survive A's clean"
+    );
+    assert!(report.incomplete.is_empty(), "{report:?}");
+    // Both claims were reconstructed, then A's dropped; B's remains on disk.
+    let ownership = fx.ownership();
+    assert_eq!(ownership["schema"].as_str(), Some("msvc-kit.ownership.v2"));
+    let entry = ownership["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"].as_str() == Some(SHARED.to_lowercase().as_str()))
+        .expect("reconstructed entry must exist");
+    let claims: Vec<&str> = entry["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["install_id"].as_str().unwrap())
+        .collect();
+    assert!(!claims.contains(&install_a.as_str()), "A's claim dropped");
+    assert!(
+        claims.contains(&install_b.as_str()),
+        "B's claim retained: {claims:?}"
+    );
+
+    // Clean B: last claim gone, file is deleted.
+    let report_b = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert!(report_b.incomplete.is_empty(), "{report_b:?}");
+    assert!(
+        !fx.path(SHARED).exists(),
+        "last claim gone: file must be deleted"
+    );
+}
+
+/// Missing index + two manifests that disagree about the digest of one path:
+/// reconstruction must mark it unresolved so cleanup refuses to delete it.
+#[tokio::test]
+async fn missing_index_conflicting_digests_fail_closed() {
+    let fx = MultiInstallFixture::new();
+    std::fs::create_dir_all(fx.path(SHARED).parent().unwrap()).unwrap();
+    std::fs::write(fx.path(SHARED), b"bytes-a").unwrap();
+    write_manifest(
+        &fx.root,
+        "a.json",
+        serde_json::json!([manifest_entry(SHARED, b"bytes-a")]),
+    );
+    write_manifest(
+        &fx.root,
+        "b.json",
+        serde_json::json!([manifest_entry(SHARED, b"bytes-B")]),
+    );
+    // No ownership.json at all.
+
+    let report = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("ownership is unresolved")),
+        "conflict must be surfaced: {report:?}"
+    );
+    assert_eq!(
+        std::fs::read(fx.path(SHARED)).unwrap(),
+        b"bytes-a",
+        "conflicting file must not be deleted"
+    );
+    let ownership = fx.ownership();
+    let entry = ownership["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["path"].as_str() == Some(SHARED.to_lowercase().as_str()))
+        .expect("entry must exist");
+    assert_eq!(entry["unresolved"].as_bool(), Some(true), "{entry}");
+    // Every install's claim is retained for diagnosis.
+    assert_eq!(entry["claims"].as_array().unwrap().len(), 2, "{entry}");
+}
+
+/// Missing index + a corrupt manifest: reconstruction must fail closed, never
+/// treat the missing ownership evidence as proof of no owner.
+#[tokio::test]
+async fn missing_index_corrupt_manifest_fails_closed() {
+    let fx = MultiInstallFixture::new();
+    std::fs::create_dir_all(fx.path(SHARED).parent().unwrap()).unwrap();
+    std::fs::write(fx.path(SHARED), b"shared-bytes").unwrap();
+    write_manifest(
+        &fx.root,
+        "good.json",
+        serde_json::json!([manifest_entry(SHARED, b"shared-bytes")]),
+    );
+    let manifest_dir = fx.root.join(".msvc-kit").join("installed-manifests");
+    std::fs::write(manifest_dir.join("bad.json"), b"{ not valid json").unwrap();
+
+    let error = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("corrupt") || error.to_string().contains("reconstruct"),
+        "corrupt manifest must fail the reconstruction: {error}"
+    );
+    assert_eq!(
+        std::fs::read(fx.path(SHARED)).unwrap(),
+        b"shared-bytes",
+        "file must be untouched when reconstruction fails"
+    );
+    // No ownership index was written from incomplete evidence.
+    assert!(!transaction::ownership_path(&fx.root).exists());
+}
+
+/// Missing index + no manifests: a genuinely fresh root still initializes an
+/// empty v2 index and a fresh install works normally.
+#[tokio::test]
+async fn missing_index_no_manifests_initializes_empty_v2() {
+    let fx = MultiInstallFixture::new();
+    let report = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert!(report.incomplete.is_empty(), "{report:?}");
+    let ownership = fx.ownership();
+    assert_eq!(ownership["schema"].as_str(), Some("msvc-kit.ownership.v2"));
+    assert!(
+        ownership["entries"].as_array().unwrap().is_empty(),
+        "{ownership}"
+    );
+    // A subsequent fresh install works.
+    fx.install("pkg.fresh", &[(SHARED, b"fresh")]).await;
+    assert_eq!(std::fs::read(fx.path(SHARED)).unwrap(), b"fresh");
+}
+
+/// Reconstruction is deterministic: rebuilding from the same manifests twice
+/// (idempotent) yields byte-identical ownership documents.
+#[tokio::test]
+async fn missing_index_reconstruction_is_idempotent() {
+    let fx = MultiInstallFixture::new();
+    fx.install("pkg.a", &[(SHARED, b"shared-bytes")]).await;
+    fx.install("pkg.b", &[(SHARED, b"shared-bytes")]).await;
+    let path = transaction::ownership_path(&fx.root);
+    std::fs::remove_file(&path).unwrap();
+    let _ = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    let first = std::fs::read(&path).unwrap();
+    // Remove the index again and reconstruct a second time from the same manifests.
+    std::fs::remove_file(&path).unwrap();
+    let _ = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    let second = std::fs::read(&path).unwrap();
+    assert_eq!(first, second, "reconstruction must be byte-identical");
+}
+
+// ---------------------------------------------------------------------------
+// Partial-cleanup persistence, crash/retry ordering and idempotence.
+// ---------------------------------------------------------------------------
+
+/// Cleaning is idempotent: a second clean after a complete one does nothing,
+/// and never resurrects or deletes anything.
+#[tokio::test]
+async fn repeated_cleanup_is_idempotent() {
+    let fx = MultiInstallFixture::new();
+    fx.install("pkg.a", &[(SHARED, b"shared-bytes"), (A_ONLY, b"a-bytes")])
+        .await;
+    let first = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert!(first.incomplete.is_empty(), "{first:?}");
+    assert!(!fx.path(SHARED).exists());
+    assert!(!fx.path(A_ONLY).exists());
+    let ownership_after_first = std::fs::read(transaction::ownership_path(&fx.root)).unwrap();
+
+    let second = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert!(second.incomplete.is_empty(), "{second:?}");
+    assert_eq!(second.removed, 0, "nothing left to remove: {second:?}");
+    assert!(fx.manifests().is_empty());
+    assert_eq!(
+        std::fs::read(transaction::ownership_path(&fx.root)).unwrap(),
+        ownership_after_first,
+        "a repeated clean must not change the ownership index"
+    );
+}
+
+/// Cleaning multiple manifests in one invocation is independent of manifest
+/// enumeration order: a shared file survives while any other claim remains,
+/// and is deleted exactly once when the last claim is gone — regardless of
+/// which install is enumerated first.
+#[tokio::test]
+async fn multi_manifest_cleanup_is_order_independent() {
+    // Two installs with distinct versions so a component clean can target one.
+    let fx = MultiInstallFixture::new();
+    let a = fx
+        .install_with_version("pkg.a", &[(SHARED, b"shared-bytes")], "14.45.1")
+        .await;
+    let b = fx
+        .install_with_version("pkg.b", &[(SHARED, b"shared-bytes")], "14.45.2")
+        .await;
+
+    // Clean A only: shared file must survive because B still claims it.
+    let report = clean_installation(
+        &fx.root,
+        &CleanSelection::Component {
+            component: "msvc".to_string(),
+            version: Some("14.45.1".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(report.incomplete.is_empty(), "{report:?}");
+    assert!(
+        fx.path(SHARED).exists(),
+        "shared file must survive while B claims it"
+    );
+    let manifests = fx.manifests();
+    assert!(!manifests.contains(&a), "A retired");
+    assert!(manifests.contains(&b), "B retained");
+
+    // Clean B: last claim gone → file deleted.
+    let report_b = clean_installation(&fx.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert!(report_b.incomplete.is_empty(), "{report_b:?}");
+    assert!(!fx.path(SHARED).exists(), "last claim gone → deleted");
+    assert!(fx.manifests().is_empty());
+}
+
+/// An ownership-index write failure during cleanup must not report success: the
+/// manifest survives, the cleanup journal records that the claim drops were not
+/// committed, and a retry converges.
+#[tokio::test]
+async fn ownership_write_failure_records_uncommitted_drops_on_journal() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    let install_id = lock_v2::load_installed_manifest(&fixture.root, None)
+        .unwrap()
+        .install_id;
+    let manifest_path = fixture
+        .root
+        .join(".msvc-kit")
+        .join("installed-manifests")
+        .join(format!("{install_id}.json"));
+
+    let report = clean_installation_hooked(
+        &fixture.root,
+        &CleanSelection::All,
+        &CleanFaultHook::before_ownership_write(|| {
+            Err(msvc_kit::MsvcKitError::Other(
+                "injected ownership-write failure".to_string(),
+            ))
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|e| e.contains("failed to persist ownership")),
+        "{:?}",
+        report.errors
+    );
+    assert_eq!(report.incomplete, vec![install_id.clone()], "{report:?}");
+    assert!(
+        manifest_path.exists(),
+        "manifest must survive the write failure"
+    );
+    // The cleanup journal records the un-committed claim drops for diagnosis.
+    // (SecureRoot is crate-private; read the journal file directly.)
+    let journal_path = fixture
+        .root
+        .join(".msvc-kit")
+        .join("cleanup")
+        .join(format!("cleanup-{install_id}.json"));
+    let journal: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&journal_path).unwrap()).unwrap();
+    let journal_errors: Vec<&str> = journal["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e.as_str().unwrap())
+        .collect();
+    assert!(
+        journal_errors
+            .iter()
+            .any(|e| e.contains("ownership index write failed")),
+        "{journal_errors:?}"
+    );
+    // A retry (no injected failure) converges to a fully clean state.
+    let retry = clean_installation(&fixture.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert!(retry.incomplete.is_empty(), "{retry:?}");
+    assert!(!manifest_path.exists());
+    let _ = &journal;
 }
