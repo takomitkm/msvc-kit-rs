@@ -65,10 +65,13 @@ jobs:
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR = "$env:RUNNER_TEMP/target-baseline"
+          $old = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'  # checker writes its verdict to stderr
           python scripts/symbols_check.py `
             --exe "$env:CARGO_TARGET_DIR/release/msvc-kit.exe" `
-            --json "$env:RUNNER_TEMP/baseline-report.json" | Tee-Object "$env:RUNNER_TEMP/baseline-report.txt"
+            --json "$env:RUNNER_TEMP/baseline-report.json" 2>&1 | Tee-Object "$env:RUNNER_TEMP/baseline-report.txt"
           $rc = $LASTEXITCODE
+          $ErrorActionPreference = $old
           Write-Host "BASELINE symbols_check exit=$rc (expect 3 = pdb_stub)"
           if ($rc -ne 3) { throw "expected baseline PDB to be rejected as stub (exit 3), got $rc" }
 
