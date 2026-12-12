@@ -202,16 +202,53 @@ jobs:
           RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || needs.check-tag.outputs.tag_name }}
         run: python scripts/release.py build --tag "$env:RELEASE_TAG"
 
-      - name: Rename binary
+      - name: Verify and stage EXE + detached PDB
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || needs.check-tag.outputs.tag_name }}
         run: |
-          Copy-Item "target/release/msvc-kit.exe" "$env:RUNNER_TEMP/msvc-kit-x86_64-windows.exe"
+          $ErrorActionPreference = 'Stop'
+          $exe = 'target/release/msvc-kit.exe'
+          # MSVC names the PDB after the crate (`msvc_kit.pdb`), not the binary.
+          $pdb = 'target/release/msvc_kit.pdb'
+          if (-not (Test-Path $exe)) { throw "missing release EXE: $exe" }
+          if (-not (Test-Path $pdb)) { throw "missing Release PDB: $pdb (debug symbols were not generated)" }
+          if ((Get-Item $pdb).Length -le 0) { throw "Release PDB is empty: $pdb" }
+
+          # Fail the release if the PDB does not match the EXE or is a stub.
+          python scripts/symbols_check.py --exe $exe --pdb $pdb --json "$env:RUNNER_TEMP/symbols-report.json"
+
+          $tag = $env:RELEASE_TAG
+          if (-not $tag) { throw 'RELEASE_TAG is empty' }
+          $commit = git rev-parse HEAD
+          rustc -Vv | Out-File -FilePath "$env:RUNNER_TEMP/rustc-version.txt" -Encoding utf8
+
+          $stage = Join-Path $env:RUNNER_TEMP 'symbols'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe "$env:RUNNER_TEMP/msvc-kit-x86_64-windows.exe"
+          Copy-Item $pdb (Join-Path $stage 'msvc_kit.pdb')
+          Copy-Item 'scripts/symbols_README.md' (Join-Path $stage 'README.md')
+          python scripts/symbols_manifest.py `
+            --exe "$env:RUNNER_TEMP/msvc-kit-x86_64-windows.exe" `
+            --pdb (Join-Path $stage 'msvc_kit.pdb') `
+            --tag $tag --sha $commit --target x86_64-pc-windows-msvc `
+            --rustc "$env:RUNNER_TEMP/rustc-version.txt" `
+            --output (Join-Path $stage 'SYMBOLS-MANIFEST.json')
+          Compress-Archive -Path (Join-Path $stage '*') `
+            -DestinationPath "$env:RUNNER_TEMP/msvc-kit-x86_64-windows-debug-symbols.zip"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v7
         with:
           name: msvc-kit-x86_64-windows
           path: ${{ runner.temp }}/msvc-kit-x86_64-windows.exe
+          if-no-files-found: error
+
+      - name: Upload debug symbols artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: msvc-kit-x86_64-windows-debug-symbols
+          path: ${{ runner.temp }}/msvc-kit-x86_64-windows-debug-symbols.zip
           if-no-files-found: error
 
   # Create GitHub Release with binary artifact
@@ -263,8 +300,16 @@ jobs:
           name: msvc-kit-x86_64-windows
           path: ${{ runner.temp }}/artifacts/
 
-      - name: Check release asset
-        run: test -s "$RUNNER_TEMP/artifacts/msvc-kit-x86_64-windows.exe"
+      - name: Download debug symbols
+        uses: actions/download-artifact@v8
+        with:
+          name: msvc-kit-x86_64-windows-debug-symbols
+          path: ${{ runner.temp }}/artifacts/
+
+      - name: Check release assets
+        run: |
+          test -s "$RUNNER_TEMP/artifacts/msvc-kit-x86_64-windows.exe"
+          test -s "$RUNNER_TEMP/artifacts/msvc-kit-x86_64-windows-debug-symbols.zip"
 
       - name: Read the committed release notes
         env:
@@ -282,7 +327,9 @@ jobs:
           # Manual tags use the matching committed CHANGELOG section above.
           omitBodyDuringUpdate: true
           omitNameDuringUpdate: true
-          artifacts: ${{ runner.temp }}/artifacts/msvc-kit-x86_64-windows.exe
+          artifacts: |
+            ${{ runner.temp }}/artifacts/msvc-kit-x86_64-windows.exe
+            ${{ runner.temp }}/artifacts/msvc-kit-x86_64-windows-debug-symbols.zip
 
           draft: false
           prerelease: false
