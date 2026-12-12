@@ -276,12 +276,43 @@ pub(super) fn open_lock_file(
     .ok_or_else(|| missing(path))
 }
 
+/// Whether this platform exposes an atomic "rename only if the destination
+/// does not exist" primitive through `rustix`.
+///
+/// Linux/Android provide `renameat2(..., RENAME_NOREPLACE)` (Linux ≥ 3.15),
+/// Apple platforms provide `renamex_np(..., RENAME_EXCL)`, and Redox
+/// provides `RENAME_NOREPLACE`. Every other Unix target has no portable
+/// equivalent in the dependency set, so the no-replace path fails closed
+/// instead of degrading to `renameat` (which silently replaces).
+pub(super) const fn supports_atomic_no_replace() -> bool {
+    cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "redox"
+    ))
+}
+
 pub(super) fn rename_child(
     from_parent: &DirHandle,
     from_name: &OsString,
     to_parent: &DirHandle,
     to_name: &OsString,
-    _replace: bool,
+    replace: bool,
+    path: &Path,
+) -> Result<()> {
+    if replace {
+        rename_replacing(from_parent, from_name, to_parent, to_name, path)
+    } else {
+        rename_no_replace(from_parent, from_name, to_parent, to_name, path)
+    }
+}
+
+fn rename_replacing(
+    from_parent: &DirHandle,
+    from_name: &OsString,
+    to_parent: &DirHandle,
+    to_name: &OsString,
     path: &Path,
 ) -> Result<()> {
     // renameat replaces an existing destination atomically; it never follows a
@@ -296,6 +327,77 @@ pub(super) fn rename_child(
         Err(error) if error == rustix::io::Errno::LOOP => Err(reparse(path)),
         Err(error) => Err(plain(error)),
     }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+))]
+fn rename_no_replace(
+    from_parent: &DirHandle,
+    from_name: &OsString,
+    to_parent: &DirHandle,
+    to_name: &OsString,
+    path: &Path,
+) -> Result<()> {
+    // Atomic: the kernel compares and inserts the destination entry in one
+    // operation, so a destination created between any preceding observation
+    // and this call makes the call fail with EEXIST instead of replacing it.
+    match rustix::fs::renameat_with(
+        from_parent.0.as_fd(),
+        from_name.as_os_str(),
+        to_parent.0.as_fd(),
+        to_name.as_os_str(),
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => Ok(()),
+        Err(error) if error == rustix::io::Errno::EXIST => Err(MsvcKitError::Other(format!(
+            "Refusing to rename {:?}: the destination already exists (no-replace rename)",
+            path
+        ))),
+        Err(error) if error == rustix::io::Errno::LOOP => Err(reparse(path)),
+        Err(error)
+            if error == rustix::io::Errno::INVAL
+                || error == rustix::io::Errno::NOSYS
+                || error == rustix::io::Errno::OPNOTSUPP =>
+        {
+            // The kernel or filesystem does not implement the flag. Falling
+            // back to renameat would silently replace an existing
+            // destination, which is exactly what the no-replace contract
+            // forbids, so refuse the operation instead.
+            Err(MsvcKitError::Other(format!(
+                "Refusing to rename {:?} without replacement: this kernel or filesystem \
+                 cannot guarantee an atomic no-replace rename",
+                path
+            )))
+        }
+        Err(error) => Err(plain(error)),
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "redox"
+)))]
+fn rename_no_replace(
+    _from_parent: &DirHandle,
+    _from_name: &OsString,
+    _to_parent: &DirHandle,
+    _to_name: &OsString,
+    path: &Path,
+) -> Result<()> {
+    // `renameat` would replace an existing destination; implementing
+    // no-replace as `stat` + `renameat` would reintroduce a check-then-act
+    // race. Fail closed instead of pretending the guarantee holds.
+    Err(MsvcKitError::Other(format!(
+        "Refusing to rename {:?} without replacement: atomic no-replace rename is not \
+         implemented for this Unix target; refusing to fall back to renameat",
+        path
+    )))
 }
 
 pub(super) fn remove_entry(parent: &DirHandle, name: &OsString, _path: &Path) -> Result<()> {
@@ -432,4 +534,158 @@ pub(super) fn copy_mode(mode: Option<u32>, target: &SecureFile) -> Result<()> {
         rustix::fs::fchmod(&target.file, rustix::fs::Mode::from_raw_mode(mode)).map_err(plain)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(dir: &std::path::Path) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// P1 regression: no-replace rename must fail when the destination exists,
+    /// must leave both files untouched, and must not create any extra entry
+    /// (the old implementation used `renameat`, which silently replaced).
+    #[test]
+    fn no_replace_rename_refuses_an_existing_destination() {
+        let guard = tempfile::tempdir().unwrap();
+        std::fs::write(guard.path().join("source"), b"source-bytes").unwrap();
+        std::fs::write(guard.path().join("destination"), b"destination-bytes").unwrap();
+
+        let dir = open_root(guard.path()).unwrap();
+        let error = rename_child(
+            &dir,
+            &OsString::from("source"),
+            &dir,
+            &OsString::from("destination"),
+            false,
+            Path::new("destination"),
+        )
+        .unwrap_err();
+
+        if supports_atomic_no_replace() {
+            assert!(error.to_string().contains("already exists"), "{error}");
+        } else {
+            assert!(
+                error.to_string().contains("not implemented for this Unix target"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(guard.path().join("source")).unwrap(),
+            b"source-bytes",
+            "the source must not be moved"
+        );
+        assert_eq!(
+            std::fs::read(guard.path().join("destination")).unwrap(),
+            b"destination-bytes",
+            "the destination must not be overwritten"
+        );
+        assert_eq!(names(guard.path()), vec!["destination", "source"]);
+    }
+
+    /// Replace semantics stay intact: the destination is atomically replaced.
+    #[test]
+    fn replacing_rename_replaces_the_destination() {
+        let guard = tempfile::tempdir().unwrap();
+        std::fs::write(guard.path().join("source"), b"source-bytes").unwrap();
+        std::fs::write(guard.path().join("destination"), b"destination-bytes").unwrap();
+
+        let dir = open_root(guard.path()).unwrap();
+        rename_child(
+            &dir,
+            &OsString::from("source"),
+            &dir,
+            &OsString::from("destination"),
+            true,
+            Path::new("destination"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read(guard.path().join("destination")).unwrap(),
+            b"source-bytes"
+        );
+        assert_eq!(names(guard.path()), vec!["destination"]);
+    }
+
+    /// No-replace works across two pinned parent directories too.
+    #[test]
+    fn no_replace_rename_across_directories_refuses_an_existing_destination() {
+        let guard = tempfile::tempdir().unwrap();
+        std::fs::create_dir(guard.path().join("from")).unwrap();
+        std::fs::create_dir(guard.path().join("to")).unwrap();
+        std::fs::write(guard.path().join("from").join("file"), b"new").unwrap();
+        std::fs::write(guard.path().join("to").join("file"), b"old").unwrap();
+
+        let from = open_dir_required(&open_root(guard.path()).unwrap(), &OsString::from("from"), Path::new("from")).unwrap();
+        let to = open_dir_required(&open_root(guard.path()).unwrap(), &OsString::from("to"), Path::new("to")).unwrap();
+        let error = rename_child(
+            &from,
+            &OsString::from("file"),
+            &to,
+            &OsString::from("file"),
+            false,
+            Path::new("to/file"),
+        )
+        .unwrap_err();
+
+        if supports_atomic_no_replace() {
+            assert!(error.to_string().contains("already exists"), "{error}");
+        }
+        assert_eq!(
+            std::fs::read(guard.path().join("from").join("file")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            std::fs::read(guard.path().join("to").join("file")).unwrap(),
+            b"old"
+        );
+    }
+
+    /// Race-oriented: a destination created after the source was opened but
+    /// before the rename must make the operation fail atomically.
+    #[test]
+    fn no_replace_rename_fails_when_the_destination_appears_before_the_call() {
+        let guard = tempfile::tempdir().unwrap();
+        std::fs::write(guard.path().join("source"), b"source-bytes").unwrap();
+        let root = guard.path().to_path_buf();
+        let secure = SecureRoot::open(&root).unwrap();
+        let hook = move || {
+            std::fs::write(root.join("destination"), b"created-after-open").unwrap();
+            Ok(())
+        };
+
+        let error = secure
+            .rename_verified_hooked(
+                Path::new("source"),
+                Path::new("destination"),
+                None,
+                Some(&hook),
+            )
+            .unwrap_err();
+
+        if supports_atomic_no_replace() {
+            assert!(error.to_string().contains("already exists"), "{error}");
+        } else {
+            assert!(
+                error.to_string().contains("not implemented for this Unix target"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(guard.path().join("source")).unwrap(),
+            b"source-bytes"
+        );
+        assert_eq!(
+            std::fs::read(guard.path().join("destination")).unwrap(),
+            b"created-after-open"
+        );
+    }
 }
