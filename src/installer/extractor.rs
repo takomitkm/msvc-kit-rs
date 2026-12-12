@@ -140,6 +140,14 @@ fn format_msiexec_failure(
         log_path.display()
     );
 
+    // Exit codes are generic (1603 in particular); the verbose log names the
+    // concrete failure, e.g. `Error 1304 ... Error writing to file: <path>`
+    // when the target path exceeds MAX_PATH. Surface it instead of making the
+    // user dig the log out of the download directory.
+    if let Some(line) = super::msi::first_installer_failure_line(log_path) {
+        message.push_str(&format!("\nInner error: {line}"));
+    }
+
     match code {
         Some(1603) => message.push_str(
             "\nNext steps: retry with a shorter --target-dir such as C:\\msvc-kit, make sure antivirus or another installer is not locking the target directory, then rerun the command.",

@@ -333,14 +333,23 @@ where symlinks are always available to the test user).
 
 1. **MSI administrative extraction is not handle-anchored.** `msiexec /a`
    is an external Windows Installer process that writes to `TARGETDIR` by
-   path. We cannot intercept its syscalls. Mitigation: the staging directory
-   is created with an exclusive random transaction id through the secure
-   root; after extraction every staged file is enumerated and hashed through
-   the secure root, and any reparse point in the staged tree is refused. A
-   redirected MSI extraction therefore cannot reach the commit path, but it
-   could create files outside the root during extraction. This is the one
-   operation in the audit inventory without a full handle-anchored
-   guarantee, and it is called out explicitly rather than hidden.
+   path. We cannot intercept its syscalls. Mitigation: every MSI payload is
+   extracted into a short-lived workspace under the user temp directory
+   (`%TEMP%\m<8 hex>`) and the extracted tree is imported into the transaction
+   staging directory through `SecureRoot` (handle-anchored creates and
+   writes, reparse points refused). A redirected MSI extraction can therefore
+   only write inside that private temp workspace; it cannot reach the install
+   root or the commit path, and the workspace is removed when extraction
+   finishes. The workspace is deliberately outside the install root because
+   `msiexec` enforces the Win32 260-character `MAX_PATH` limit: the SDK 28000
+   `Windows Kits\10\References\...` paths are ~200 characters, so any
+   transaction-style prefix under the root pushes them past the limit and
+   `msiexec` fails with the generic 1603 (`Error 1304` in its verbose log).
+   This remains the one operation in the audit inventory without a full
+   handle-anchored guarantee, and it is called out explicitly rather than
+   hidden. A `%TEMP%` path longer than roughly 55 characters can still exceed
+   `MAX_PATH`; the failure message now includes the `Error 1304` line with
+   the offending path.
 2. **File-content substitution inside the root** is not prevented; it is
    detected by hashes. An attacker with write access inside the root can
    always rewrite bytes directly.
@@ -420,13 +429,15 @@ reported explicitly by the test (`SKIP: ...`) and is not counted as coverage.
 - `tests/cache_gc_cli_tests.rs` was not rustfmt-clean at `HEAD` under the local
   rustfmt; the formatting-only normalization in the test commit restores
   `cargo fmt --check` green. No behavioral change.
-- The GitHub Actions `Test Action` matrix is pre-existing red on this branch
-  for the SDK 28000 payload set: a baseline run at `d00d488` (fork run
-  `47767217110`) fails `Action (sdk, x64 to x64)` and the `all` variants with
-  `msiexec` error 1603 for `Windows Desktop Extension SDK Contracts-x86_en-us.msi`,
-  while `Action (msvc, x64 to x64)` passes. The same failure appears on the
-  validated head and is therefore not attributable to this change. The SDK
-  MSI administrative extraction limitation is documented in §8.
+- The GitHub Actions `Test Action` SDK matrix failure for SDK 28000 was
+  reproduced and attributed to the transaction staging path, not to the SDK
+  payload: `msiexec /a` writes through `MAX_PATH` (260), and the staging
+  prefix (`.msvc-kit/transactions/<id>/packages/<pkg>`) pushed the SDK's
+  ~200-character `Windows Kits\10\References\...` paths past the limit. The
+  same MSI payload extracts successfully into an 11-character `TARGETDIR` and
+  fails with 1603 / `Error 1304` into a 98-character transaction-shaped
+  `TARGETDIR`. Fixed by extracting MSI payloads into a short temp workspace
+  and importing the tree through the secure root (see §8.1).
 
 ## 10. Independent review checklist
 

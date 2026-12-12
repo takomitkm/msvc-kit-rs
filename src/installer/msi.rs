@@ -119,8 +119,7 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
 /// — e.g. `Error 1304 ... Error writing to file: <path>` when the target
 /// path exceeds MAX_PATH 260. Return the first such line (trimmed) so the
 /// caller can surface it verbatim.
-#[allow(dead_code)]
-fn first_installer_failure_line(log_path: &Path) -> Option<String> {
+pub(crate) fn first_installer_failure_line(log_path: &Path) -> Option<String> {
     let bytes = std::fs::read(log_path).ok()?;
     let text = if bytes.starts_with(&[0xFF, 0xFE]) {
         let units: Vec<u16> = bytes[2..]

@@ -909,6 +909,24 @@ impl Transaction {
                 sha256: payload_sha256,
                 size: payload_size,
             });
+            #[cfg(windows)]
+            if is_msi_payload(&payload) {
+                // `msiexec /a` builds every output path itself and writes
+                // through the Win32 MAX_PATH limit. The SDK 28000 Reference
+                // paths are ~200 characters, so the transaction staging
+                // prefix would push them past 260 and msiexec would fail
+                // with the generic 1603 (Error 1304 in its verbose log).
+                // Extract into a short temp workspace, then import the tree
+                // into staging through the secure root.
+                super::msi_stage::extract_msi_into_secure(
+                    &self.secure,
+                    &package_relative,
+                    &payload,
+                )
+                .await?;
+                extracted_any = true;
+                continue;
+            }
             super::extract_package_secure(
                 &package_anchor,
                 &payload.clone(),

@@ -7,6 +7,8 @@ mod extractor;
 pub mod lock_v2;
 pub mod maintenance;
 pub mod msi;
+#[cfg(any(windows, test))]
+mod msi_stage;
 mod path_safety;
 pub mod plan;
 pub mod provider;
