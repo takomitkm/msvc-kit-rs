@@ -240,3 +240,221 @@ async fn repair_fails_closed_without_the_cached_payload() {
     // Nothing was mutated: the tampered bytes are still there.
     assert_eq!(std::fs::read(fixture.path(FILE_A)).unwrap(), b"tampered");
 }
+
+fn write_manifest(root: &Path, name: &str, files: serde_json::Value) {
+    let dir = root.join(".msvc-kit").join("installed-manifests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let document = serde_json::json!({
+        "schema": "msvc-kit.installed-manifest.v1",
+        "install_id": name.trim_end_matches(".json"),
+        "files": files,
+        "selection": {
+            "component": "msvc",
+            "version": VERSION,
+            "host_arch": "x64",
+            "target_arch": "x64"
+        },
+        "payloads": []
+    });
+    std::fs::write(dir.join(name), serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+}
+
+fn manifest_entry(path: &str, bytes: &[u8]) -> serde_json::Value {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    serde_json::json!({
+        "path": path,
+        "size": bytes.len(),
+        "sha256": hex::encode(hasher.finalize()),
+        "owners": ["evil"],
+        "kind": "file"
+    })
+}
+
+/// Traversal entries in a manifest are reported and never resolved.
+#[tokio::test]
+async fn clean_reports_manifest_path_traversal_without_touching_outside() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    let outside = fixture._guard.path().join("outside.txt");
+    std::fs::write(&outside, b"outside-bytes").unwrap();
+    write_manifest(
+        &fixture.root,
+        "evil.json",
+        serde_json::json!([manifest_entry("../outside.txt", b"outside-bytes")]),
+    );
+
+    let report = clean_installation(&fixture.root, &CleanSelection::All)
+        .await
+        .unwrap();
+
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.contains("refusing unsafe manifest path")),
+        "traversal must be reported: {:?}",
+        report.errors
+    );
+    assert_eq!(std::fs::read(&outside).unwrap(), b"outside-bytes");
+}
+
+/// A manifest that is a symlink/reparse point is reported, not followed.
+#[tokio::test]
+async fn clean_reports_a_symlinked_manifest_without_following_it() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    let keep = fixture.path("other/keep.txt");
+    std::fs::create_dir_all(keep.parent().unwrap()).unwrap();
+    std::fs::write(&keep, b"keep-me").unwrap();
+    let outside_manifest = fixture._guard.path().join("outside-manifest.json");
+    std::fs::write(
+        &outside_manifest,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": "msvc-kit.installed-manifest.v1",
+            "install_id": "outside",
+            "files": [manifest_entry("other/keep.txt", b"keep-me")],
+            "selection": {
+                "component": "msvc",
+                "version": VERSION,
+                "host_arch": "x64",
+                "target_arch": "x64"
+            },
+            "payloads": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let link = fixture
+        .root
+        .join(".msvc-kit")
+        .join("installed-manifests")
+        .join("linked.json");
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(&outside_manifest, &link).is_ok();
+    #[cfg(windows)]
+    let created = std::os::windows::fs::symlink_file(&outside_manifest, &link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let created = false;
+    if !created {
+        eprintln!("SKIP: cannot create a file symlink on this host");
+        return;
+    }
+
+    let report = clean_installation(&fixture.root, &CleanSelection::All)
+        .await
+        .unwrap();
+
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.contains("unreadable installed manifest")),
+        "the symlinked manifest must be reported: {:?}",
+        report.errors
+    );
+    assert!(
+        keep.exists(),
+        "a manifest behind a symlink must never drive a deletion"
+    );
+}
+
+/// A recorded path that is a symlink is kept and reported, never followed.
+#[tokio::test]
+async fn clean_keeps_a_recorded_path_that_is_a_symlink() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    let outside = fixture._guard.path().join("outside-target.txt");
+    std::fs::write(&outside, b"outside-target").unwrap();
+    std::fs::remove_file(fixture.path(FILE_A)).unwrap();
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(&outside, fixture.path(FILE_A)).is_ok();
+    #[cfg(windows)]
+    let created = std::os::windows::fs::symlink_file(&outside, fixture.path(FILE_A)).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let created = false;
+    if !created {
+        eprintln!("SKIP: cannot create a file symlink on this host");
+        return;
+    }
+
+    let report = clean_installation(
+        &fixture.root,
+        &CleanSelection::Component {
+            component: "msvc".to_string(),
+            version: Some(VERSION.to_string()),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.kept_modified, vec![FILE_A.to_string()]);
+    assert_eq!(std::fs::read(&outside).unwrap(), b"outside-target");
+    assert!(std::fs::symlink_metadata(fixture.path(FILE_A))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+/// Empty directories are removed deepest-first, but a directory that still
+/// contains an unrecorded file (or is a shared parent) is left alone.
+#[tokio::test]
+async fn clean_removes_only_safe_empty_directories() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    let notes = fixture.path("VC/Tools/MSVC/14.45.1/bin/Hostx64/x64/notes.txt");
+    std::fs::write(&notes, b"mine").unwrap();
+
+    let report = clean_installation(&fixture.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert_eq!(report.removed, 2, "{report:?}");
+    assert!(notes.exists(), "unrecorded file must be kept");
+    assert!(
+        notes.parent().unwrap().exists(),
+        "a non-empty directory must be kept"
+    );
+    assert!(
+        !fixture.path("VC/Tools/MSVC/14.45.1/lib").exists(),
+        "the emptied lib directory chain must be removed"
+    );
+    assert!(
+        fixture.path("VC/Tools/MSVC/14.45.1").exists(),
+        "a shared parent that still holds bin/ must be kept"
+    );
+}
+
+#[tokio::test]
+async fn clean_reports_missing_recorded_files() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    std::fs::remove_file(fixture.path(FILE_B)).unwrap();
+
+    let report = clean_installation(&fixture.root, &CleanSelection::All)
+        .await
+        .unwrap();
+
+    assert_eq!(report.removed, 1);
+    assert_eq!(report.already_missing, 1);
+    assert!(report.kept_modified.is_empty(), "{report:?}");
+    assert_eq!(report.errors, Vec::<String>::new());
+    assert!(!fixture.path(FILE_A).exists());
+}
+
+#[tokio::test]
+async fn clean_is_idempotent_after_the_manifest_is_retired() {
+    let fixture = Fixture::new();
+    fixture.install().await;
+    clean_installation(&fixture.root, &CleanSelection::All)
+        .await
+        .unwrap();
+
+    let again = clean_installation(&fixture.root, &CleanSelection::All)
+        .await
+        .unwrap();
+    assert_eq!(again.removed, 0);
+    assert_eq!(again.already_missing, 0);
+    assert!(again.errors.is_empty(), "{:?}", again.errors);
+    assert!(again.manifests_removed.is_empty());
+}
