@@ -57,6 +57,18 @@ pub(super) struct DirHandle(HANDLE);
 /// used where a `std::fs::File` or `DirHandle` takes over.
 struct OwnedHandle(HANDLE);
 
+// `Debug` so `.unwrap()` / `.unwrap_err()` on an `Option<OwnedHandle>` /
+// `Result<Option<OwnedHandle>, _>` can format the `Ok` variant in a panic
+// message (used by the handle-lifetime tests). It reports only the raw handle
+// value; it never dereferences it, so it cannot touch freed memory.
+impl std::fmt::Debug for OwnedHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("OwnedHandle")
+            .field(&(self.0 as *const core::ffi::c_void))
+            .finish()
+    }
+}
+
 impl OwnedHandle {
     fn new(handle: HANDLE) -> Self {
         Self(handle)
@@ -913,8 +925,6 @@ pub(super) fn copy_mode(_mode: Option<u32>, _target: &SecureFile) -> Result<()> 
 #[cfg(all(test, windows))]
 mod lifetime_tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
 
     /// Every early-return path in `open_child_file` must release the handle it
     /// acquired. We prove this by making the metadata inspection fail after a
