@@ -21,7 +21,7 @@
 
 use super::*;
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-use std::os::windows::io::{FromRawHandle as _, RawHandle};
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, RawHandle};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FileDispositionInformation, FileRenameInformation, NtCreateFile, NtSetInformationFile,
@@ -50,6 +50,40 @@ const INVALID_HANDLE: HANDLE = windows_sys::Win32::Foundation::INVALID_HANDLE_VA
 const ERROR_NO_MORE_FILES: i32 = 18;
 
 pub(super) struct DirHandle(HANDLE);
+
+/// Sole owner of one raw NT handle. Every handle returned by `NtCreateFile`
+/// or `CreateFileW` is wrapped immediately; `Drop` closes it exactly once.
+/// Ownership is only released through [`OwnedHandle::into_raw`], which is
+/// used where a `std::fs::File` or `DirHandle` takes over.
+struct OwnedHandle(HANDLE);
+
+impl OwnedHandle {
+    fn new(handle: HANDLE) -> Self {
+        Self(handle)
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+
+    /// Transfer ownership out of this guard without closing the handle.
+    fn into_raw(self) -> HANDLE {
+        let handle = self.0;
+        std::mem::forget(self);
+        handle
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE {
+            // SAFETY: this guard owns the handle and closes it exactly once.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 // A HANDLE is a process-wide kernel object reference; this wrapper owns it
 // exclusively and never hands it out for concurrent use without `&self`.
@@ -247,17 +281,18 @@ fn open_dir_handle(path: &Path) -> Result<DirHandle> {
     if handle == INVALID_HANDLE {
         return Err(MsvcKitError::Io(std::io::Error::last_os_error()));
     }
-    let dir = DirHandle(handle);
-    if is_reparse(&tag_of(dir.0)?) {
+    // Own the handle immediately so every early return below closes it.
+    let handle = OwnedHandle::new(handle);
+    if is_reparse(&tag_of(handle.raw())?) {
         return Err(reparse(path));
     }
-    if !standard_of(dir.0)?.Directory {
+    if !standard_of(handle.raw())?.Directory {
         return Err(MsvcKitError::Other(format!(
             "Refusing non-directory install root {:?}",
             path
         )));
     }
-    Ok(dir)
+    Ok(DirHandle(handle.into_raw()))
 }
 
 pub(super) fn open_root(root: &Path) -> Result<DirHandle> {
@@ -338,7 +373,7 @@ fn open_child_file(
     desired_access: u32,
     disposition: u32,
     options: u32,
-) -> Result<Option<HANDLE>> {
+) -> Result<Option<OwnedHandle>> {
     let (handle, status) = nt_create(
         parent,
         name,
@@ -358,19 +393,12 @@ fn open_child_file(
         }
         return Err(status_error(status, "opening file", path));
     }
-    if is_reparse(&tag_of(handle)?) {
-        // SAFETY: the handle was just returned by NtCreateFile and is not owned
-        // by any other object yet.
-        unsafe {
-            CloseHandle(handle);
-        }
+    // Own the handle before any fallible inspection below.
+    let handle = OwnedHandle::new(handle);
+    if is_reparse(&tag_of(handle.raw())?) {
         return Err(reparse(path));
     }
-    if standard_of(handle)?.Directory {
-        // SAFETY: as above.
-        unsafe {
-            CloseHandle(handle);
-        }
+    if standard_of(handle.raw())?.Directory {
         return Err(MsvcKitError::Other(format!(
             "Refusing to treat directory {:?} as a file",
             path
@@ -379,11 +407,12 @@ fn open_child_file(
     Ok(Some(handle))
 }
 
-fn into_secure_file(handle: HANDLE) -> Result<SecureFile> {
-    let id = id_of(handle)?;
-    // SAFETY: the handle is a valid owned file handle; ownership is
-    // transferred to `File`, which closes it exactly once.
-    let file = unsafe { std::fs::File::from_raw_handle(handle as RawHandle) };
+fn into_secure_file(handle: OwnedHandle) -> Result<SecureFile> {
+    // A failure here drops `handle`, which closes it exactly once.
+    let id = id_of(handle.raw())?;
+    // SAFETY: the guard owns a valid file handle; ownership is transferred to
+    // `File`, which closes it exactly once.
+    let file = unsafe { std::fs::File::from_raw_handle(handle.into_raw() as RawHandle) };
     Ok(SecureFile { file, id })
 }
 
@@ -488,7 +517,8 @@ pub(super) fn open_lock_file(
     )?
     .ok_or_else(|| missing(path))?;
     // SAFETY: ownership of the handle is transferred to `File`.
-    Ok(unsafe { std::fs::File::from_raw_handle(handle as RawHandle) })
+    // SAFETY: ownership of the guard's handle is transferred to `File`.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle.into_raw() as RawHandle) })
 }
 
 /// `FILE_RENAME_INFORMATION` with its flexible `FileName` array. The layout is
@@ -557,21 +587,87 @@ pub(super) fn rename_child(
     // holds a correctly laid out, pointer-aligned FILE_RENAME_INFORMATION.
     let status = unsafe {
         NtSetInformationFile(
-            source,
+            source.raw(),
             &mut io_status,
             buffer_ptr as *const core::ffi::c_void,
             buffer_bytes as u32,
             FileRenameInformation,
         )
     };
-    // SAFETY: `source` is owned here and closed exactly once.
-    unsafe {
-        CloseHandle(source);
-    }
+    // Drop closes the source handle exactly once.
+    drop(source);
     if !nt_success(status) {
         return Err(status_error(status, "renaming", path));
     }
     Ok(())
+}
+
+/// Open the object itself, verify it through that handle, then delete exactly
+/// that handle. A name substitution after the open cannot redirect the delete.
+pub(super) fn remove_verified(
+    parent: &DirHandle,
+    name: &OsString,
+    path: &Path,
+    expected: ObjectId,
+    expected_sha256: &str,
+) -> Result<VerifiedRemoval> {
+    let (handle, status) = nt_create(
+        parent,
+        name,
+        FILE_GENERIC_READ | DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_OPEN,
+        FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_SYNCHRONOUS_IO_NONALERT,
+    );
+    if !nt_success(status) {
+        if status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND {
+            return Ok(VerifiedRemoval::Missing);
+        }
+        if status == STATUS_FILE_IS_A_DIRECTORY {
+            return Ok(VerifiedRemoval::NotRegular);
+        }
+        return Err(status_error(status, "opening for verified delete", path));
+    }
+    let handle = OwnedHandle::new(handle);
+    if is_reparse(&tag_of(handle.raw())?) {
+        return Ok(VerifiedRemoval::NotRegular);
+    }
+    if standard_of(handle.raw())?.Directory {
+        return Ok(VerifiedRemoval::NotRegular);
+    }
+    let id = id_of(handle.raw())?;
+    // SAFETY: `handle` owns a valid file handle; ownership is transferred to
+    // `File`, which keeps it open (and closes it exactly once) for the rest of
+    // this function.
+    let file = unsafe { std::fs::File::from_raw_handle(handle.into_raw() as RawHandle) };
+    let mut verified = SecureFile { file, id };
+    let actual = verified.hash()?;
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Ok(VerifiedRemoval::Modified);
+    }
+    if verified.id != expected {
+        return Ok(VerifiedRemoval::Substituted);
+    }
+    let disposition =
+        windows_sys::Wdk::Storage::FileSystem::FILE_DISPOSITION_INFORMATION { DeleteFile: true };
+    let mut io_status = IO_STATUS_BLOCK::default();
+    // SAFETY: the handle is valid and opened with DELETE access; the buffer
+    // matches the information class. Deleting through this handle targets the
+    // exact object that was hashed, not a later name resolution.
+    let status = unsafe {
+        NtSetInformationFile(
+            verified.file.as_raw_handle() as HANDLE,
+            &mut io_status,
+            &disposition as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&disposition) as u32,
+            FileDispositionInformation,
+        )
+    };
+    // Drop closes the handle, which completes the delete.
+    drop(verified);
+    if !nt_success(status) {
+        return Err(status_error(status, "deleting", path));
+    }
+    Ok(VerifiedRemoval::Removed)
 }
 
 pub(super) fn remove_entry(parent: &DirHandle, name: &OsString, path: &Path) -> Result<()> {
@@ -585,12 +681,10 @@ pub(super) fn remove_entry(parent: &DirHandle, name: &OsString, path: &Path) -> 
         }
         return Err(status_error(status, "opening for delete", path));
     }
-    let tag = tag_of(handle)?;
-    if !is_reparse(&tag) && standard_of(handle)?.Directory {
-        // SAFETY: the handle is owned here.
-        unsafe {
-            CloseHandle(handle);
-        }
+    // Own the handle immediately: every early return below closes it.
+    let handle = OwnedHandle::new(handle);
+    let tag = tag_of(handle.raw())?;
+    if !is_reparse(&tag) && standard_of(handle.raw())?.Directory {
         return Err(MsvcKitError::Io(std::io::Error::other(format!(
             "refusing to unlink directory {:?} as a file",
             path
@@ -602,17 +696,15 @@ pub(super) fn remove_entry(parent: &DirHandle, name: &OsString, path: &Path) -> 
     // SAFETY: `handle` is valid; the buffer matches the information class.
     let status = unsafe {
         NtSetInformationFile(
-            handle,
+            handle.raw(),
             &mut io_status,
             &disposition as *const _ as *const core::ffi::c_void,
             std::mem::size_of_val(&disposition) as u32,
             FileDispositionInformation,
         )
     };
-    // SAFETY: closing completes the delete-on-close request.
-    unsafe {
-        CloseHandle(handle);
-    }
+    // Closing completes the delete-on-close request.
+    drop(handle);
     if !nt_success(status) {
         return Err(status_error(status, "deleting", path));
     }
@@ -688,12 +780,11 @@ pub(super) fn classify(
         }
         return Err(status_error(status, "inspecting", path));
     }
-    let reparse = is_reparse(&tag_of(handle)?);
-    let directory = !reparse && standard_of(handle)?.Directory;
-    // SAFETY: the handle is owned here and closed exactly once.
-    unsafe {
-        CloseHandle(handle);
-    }
+    // Own the handle immediately: both metadata calls below can fail and must
+    // not leak it.
+    let handle = OwnedHandle::new(handle);
+    let reparse = is_reparse(&tag_of(handle.raw())?);
+    let directory = !reparse && standard_of(handle.raw())?.Directory;
     if reparse {
         Ok(Some(EntryKind::Reparse))
     } else if directory {
@@ -785,18 +876,13 @@ pub(super) fn child_object_id(
         }
         return Err(status_error(status, "inspecting", path));
     }
-    if is_reparse(&tag_of(handle)?) {
-        // SAFETY: the handle is owned here.
-        unsafe {
-            CloseHandle(handle);
-        }
+    // Own the handle immediately: both inspections below can fail and must not
+    // leak it.
+    let handle = OwnedHandle::new(handle);
+    if is_reparse(&tag_of(handle.raw())?) {
         return Err(reparse(path));
     }
-    let id = id_of(handle)?;
-    // SAFETY: the handle is owned here.
-    unsafe {
-        CloseHandle(handle);
-    }
+    let id = id_of(handle.raw())?;
     Ok(Some(id))
 }
 

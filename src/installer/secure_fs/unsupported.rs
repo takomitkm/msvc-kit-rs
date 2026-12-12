@@ -10,6 +10,12 @@ use super::*;
 
 pub(super) struct DirHandle;
 
+/// No atomic no-replace rename is implemented for unsupported platforms, so
+/// identity-checked deletion fails closed before moving anything.
+pub(super) const fn supports_atomic_no_replace() -> bool {
+    false
+}
+
 fn unsupported() -> MsvcKitError {
     MsvcKitError::Other(
         "secure filesystem operations are not implemented for this platform; refusing to fall back to path-based operations"

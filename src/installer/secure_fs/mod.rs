@@ -91,6 +91,25 @@ pub(crate) enum EntryKind {
     Reparse,
 }
 
+/// Outcome of an identity-checked deletion (see
+/// [`SecureRoot::remove_verified_hooked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifiedRemoval {
+    /// The exact object that was opened and hashed was deleted.
+    Removed,
+    /// Nothing exists at the path.
+    Missing,
+    /// The entry is not a regular file (directory, symlink, junction, FIFO,
+    /// device, ...). Nothing was deleted.
+    NotRegular,
+    /// The entry is a regular file whose bytes no longer match the expected
+    /// digest. It was left in place (restored when the platform captured it).
+    Modified,
+    /// The name no longer resolves to the object that was opened and hashed.
+    /// The replacement was not deleted.
+    Substituted,
+}
+
 /// A file opened through the secure layer.
 pub(crate) struct SecureFile {
     file: std::fs::File,
@@ -114,6 +133,14 @@ impl SecureFile {
     pub(crate) fn sync_all(&self) -> Result<()> {
         self.file.sync_all()?;
         Ok(())
+    }
+
+    /// Read from the current position into `buffer`. Only needed by the
+    /// Windows/test MSI import path.
+    #[cfg(any(windows, test))]
+    pub(crate) fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        use std::io::Read as _;
+        Ok(self.file.read(buffer)?)
     }
 
     /// Read the whole file from the start.
@@ -209,13 +236,21 @@ impl SecureRoot {
     /// Classify a path without following reparse points. A reparse point is an
     /// error (callers never accept one as a file or directory).
     pub(crate) fn classify(&self, relative: &Path) -> Result<Option<EntryKind>> {
-        let Some(parent) = self.walk_parent(relative, false)? else {
-            return Ok(None);
-        };
-        match imp::classify(parent.handle(self), &parent.leaf, relative)? {
+        match self.classify_kind(relative)? {
             Some(EntryKind::Reparse) => Err(reparse(relative)),
             other => Ok(other),
         }
+    }
+
+    /// Like [`Self::classify`], but reports a reparse point as
+    /// [`EntryKind::Reparse`] instead of an error. Used where a symlink or
+    /// junction is a *reported outcome* (for example uninstall keeps entries
+    /// it does not own) rather than a failure of the operation.
+    pub(crate) fn classify_kind(&self, relative: &Path) -> Result<Option<EntryKind>> {
+        let Some(parent) = self.walk_parent(relative, false)? else {
+            return Ok(None);
+        };
+        imp::classify(parent.handle(self), &parent.leaf, relative)
     }
 
     /// List a directory's entries (names and kinds, never following links).
@@ -358,6 +393,227 @@ impl SecureRoot {
             return Ok(());
         };
         imp::remove_entry(parent.handle(self), &parent.leaf, relative)
+    }
+
+    /// Delete `relative` only if the object at that name is still the one that
+    /// was opened and hashed by the caller: `expected` is the identity
+    /// observed through that handle and `expected_sha256` its digest.
+    ///
+    /// The entry is never deleted merely because a preceding `stat`/`hash`
+    /// observed the right bytes:
+    ///
+    /// - Windows opens the object itself with `DELETE` access and verifies the
+    ///   tag, directory flag, digest and file id **through that handle**, then
+    ///   asks the kernel to delete that handle
+    ///   (`FileDispositionInformation`). The delete therefore targets the
+    ///   verified object even if its name was replaced.
+    /// - Unix has no delete-by-descriptor primitive, so the entry is first
+    ///   captured with one atomic rename into a fresh per-deletion directory
+    ///   under `.msvc-kit/clean-quarantine/` (same filesystem, pinned parent).
+    ///   The captured object is then hashed and identity-checked; only that
+    ///   object is unlinked. A modified or substituted entry is renamed back
+    ///   with a no-replace rename and reported instead of being deleted. This
+    ///   needs the atomic no-replace rename primitive; platforms without it
+    ///   fail closed before anything is moved.
+    ///
+    /// `hook` runs after the parent directory handle is pinned and before the
+    /// platform deletion; tests use it to substitute entries deterministically
+    /// at the security boundary.
+    pub(crate) fn remove_verified_hooked(
+        &self,
+        relative: &Path,
+        expected: ObjectId,
+        expected_sha256: &str,
+        hook: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<VerifiedRemoval> {
+        let Some(parent) = self.walk_parent(relative, false)? else {
+            return Ok(VerifiedRemoval::Missing);
+        };
+        if let Some(hook) = hook {
+            hook()?;
+        }
+        #[cfg(windows)]
+        {
+            imp::remove_verified(
+                parent.handle(self),
+                &parent.leaf,
+                relative,
+                expected,
+                expected_sha256,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            self.remove_verified_captured(&parent, relative, expected, expected_sha256)
+        }
+    }
+
+    /// Unix identity-checked deletion: atomically capture the name into a
+    /// private directory, verify the captured object, then unlink only that
+    /// object. Anything that fails verification is restored with a
+    /// no-replace rename.
+    #[cfg(not(windows))]
+    fn remove_verified_captured(
+        &self,
+        parent: &ParentAndLeaf,
+        relative: &Path,
+        expected: ObjectId,
+        expected_sha256: &str,
+    ) -> Result<VerifiedRemoval> {
+        if !imp::supports_atomic_no_replace() {
+            return Err(MsvcKitError::Other(format!(
+                "Refusing to delete {:?}: this Unix target has no atomic no-replace rename, \
+                 which identity-checked deletion needs to restore a captured entry",
+                relative
+            )));
+        }
+        let run_relative = self.create_quarantine_dir()?;
+        let item_relative = run_relative.join("item");
+        let quarantine = self
+            .walk_parent(&item_relative, true)?
+            .ok_or_else(|| missing(&item_relative))?;
+        // Atomic capture of *whatever* currently owns the name. From here on
+        // the original name is free, so a failed verification can restore the
+        // captured entry without ever overwriting something else.
+        if let Err(error) = imp::rename_child(
+            parent.handle(self),
+            &parent.leaf,
+            quarantine.handle(self),
+            &quarantine.leaf,
+            false,
+            relative,
+        ) {
+            let _ = self.remove_empty_dir(&run_relative);
+            return match error {
+                MsvcKitError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(VerifiedRemoval::Missing)
+                }
+                other => Err(other),
+            };
+        }
+        let captured_kind = imp::classify(
+            quarantine.handle(self),
+            &quarantine.leaf,
+            &item_relative,
+        )?;
+        let Some(captured_kind) = captured_kind else {
+            return Err(MsvcKitError::Other(format!(
+                "Refusing to delete {:?}: the captured entry vanished from the quarantine \
+                 before it could be verified",
+                relative
+            )));
+        };
+        if captured_kind != EntryKind::File {
+            return self.restore_captured(parent, relative, &quarantine, &run_relative);
+        }
+        let mut captured = imp::open_file_read(
+            quarantine.handle(self),
+            &quarantine.leaf,
+            &item_relative,
+        )?
+        .ok_or_else(|| missing(&item_relative))?;
+        let actual = captured.hash()?;
+        let identity = captured.id;
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            drop(captured);
+            return self.restore_captured(parent, relative, &quarantine, &run_relative);
+        }
+        if identity != expected {
+            drop(captured);
+            return self.restore_substituted(parent, relative, &quarantine, &run_relative);
+        }
+        drop(captured);
+        imp::remove_entry(quarantine.handle(self), &quarantine.leaf, &item_relative)?;
+        self.discard_quarantine_dir(&run_relative);
+        Ok(VerifiedRemoval::Removed)
+    }
+
+    #[cfg(not(windows))]
+    fn restore_captured(
+        &self,
+        parent: &ParentAndLeaf,
+        relative: &Path,
+        quarantine: &ParentAndLeaf,
+        run_relative: &Path,
+    ) -> Result<VerifiedRemoval> {
+        match imp::rename_child(
+            quarantine.handle(self),
+            &quarantine.leaf,
+            parent.handle(self),
+            &parent.leaf,
+            false,
+            relative,
+        ) {
+            Ok(()) => {
+                self.discard_quarantine_dir(run_relative);
+                let kind = imp::classify(parent.handle(self), &parent.leaf, relative)?;
+                Ok(if kind == Some(EntryKind::File) {
+                    VerifiedRemoval::Modified
+                } else {
+                    VerifiedRemoval::NotRegular
+                })
+            }
+            Err(error) => Err(MsvcKitError::Other(format!(
+                "Refusing to delete {:?}: the entry changed while it was being removed and the \
+                 captured object could not be restored to its original name ({error}). It was \
+                 NOT deleted and remains under {:?}",
+                relative, run_relative
+            ))),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn restore_substituted(
+        &self,
+        parent: &ParentAndLeaf,
+        relative: &Path,
+        quarantine: &ParentAndLeaf,
+        run_relative: &Path,
+    ) -> Result<VerifiedRemoval> {
+        match imp::rename_child(
+            quarantine.handle(self),
+            &quarantine.leaf,
+            parent.handle(self),
+            &parent.leaf,
+            false,
+            relative,
+        ) {
+            Ok(()) => {
+                self.discard_quarantine_dir(run_relative);
+                Ok(VerifiedRemoval::Substituted)
+            }
+            Err(error) => Err(MsvcKitError::Other(format!(
+                "Refusing to delete {:?}: its name was substituted while it was being removed \
+                 and the replacement could not be restored to the original name ({error}). The \
+                 replacement was NOT deleted and remains under {:?}",
+                relative, run_relative
+            ))),
+        }
+    }
+
+    /// Create one fresh per-deletion directory under the pinned control tree.
+    #[cfg(not(windows))]
+    fn create_quarantine_dir(&self) -> Result<PathBuf> {
+        let base = Path::new(".msvc-kit").join("clean-quarantine");
+        self.ensure_dir(&base)?;
+        let unique = format!(
+            "run-{:016x}-{:08x}",
+            rand::random::<u64>(),
+            std::process::id()
+        );
+        let run_relative = base.join(unique);
+        self.create_dir(&run_relative)?;
+        Ok(run_relative)
+    }
+
+    /// Best-effort removal of the empty per-deletion directory and its empty
+    /// parent. A hostile entry left in the quarantine is never recursed into.
+    #[cfg(not(windows))]
+    fn discard_quarantine_dir(&self, run_relative: &Path) {
+        let _ = self.remove_empty_dir(run_relative);
+        if let Some(base) = run_relative.parent() {
+            let _ = self.remove_empty_dir(base);
+        }
     }
 
     /// Remove one directory that must already be empty.

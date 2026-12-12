@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{MsvcKitError, Result};
 use crate::installer::contracts::InstalledManifest;
 use crate::installer::lock_v2::{self, InstalledDiff};
+use crate::installer::secure_fs::{EntryKind, SecureRoot, VerifiedRemoval};
 use crate::installer::transaction;
 
 /// Which installed selections a clean/uninstall applies to.
@@ -65,36 +66,74 @@ pub async fn verify_installation(
 /// Manifest-driven uninstall: delete only files this selection recorded, and
 /// only while their bytes still match the manifest. Modified or unrecorded
 /// files are kept and reported. Never removes a whole shared directory.
+///
+/// Every filesystem access is anchored to an open handle for the installation
+/// root: manifests are enumerated and read without following reparse points,
+/// each recorded file is hashed through an open handle, and the deletion is
+/// identity-checked ([`SecureRoot::remove_verified_hooked`]) so the object
+/// that is deleted is the object whose bytes were verified. Empty-directory
+/// cleanup is parent-handle-relative and never recursive.
 pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Result<CleanReport> {
-    // Serialize with installers on the same root.
-    let _lock = crate::toolchain_lock::lock_installation(root)?;
     let mut report = CleanReport::default();
-    let manifests_dir = root.join(".msvc-kit").join("installed-manifests");
-    let mut manifests: Vec<(PathBuf, InstalledManifest)> = Vec::new();
-    match std::fs::read_dir(&manifests_dir) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                match std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<InstalledManifest>(&bytes).ok())
-                {
-                    Some(manifest) => manifests.push((path, manifest)),
-                    None => report
-                        .errors
-                        .push(format!("unreadable installed manifest: {}", path.display())),
-                }
-            }
-        }
+    // A root that does not exist has nothing to clean.
+    match std::fs::symlink_metadata(root) {
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(report),
         Err(error) => return Err(error.into()),
     }
+    let secure = SecureRoot::open(root)?;
+    // Serialize with installers on the same root; the lock file is opened
+    // through the anchored root, not re-resolved by path.
+    let _lock = crate::toolchain_lock::lock_installation_secure(root, &secure)?;
+
+    let manifests_relative =
+        Path::new(".msvc-kit").join(transaction::INSTALLED_MANIFESTS_DIR);
+    let mut manifests: Vec<(PathBuf, InstalledManifest)> = Vec::new();
+    match secure.classify_kind(&manifests_relative)? {
+        None => return Ok(report),
+        Some(EntryKind::Dir) => {
+            for (name, kind) in secure.list_dir(&manifests_relative)? {
+                let relative = manifests_relative.join(&name);
+                if relative.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                    continue;
+                }
+                let display = root.join(&relative).display().to_string();
+                // A manifest that is a reparse point or not a regular file is
+                // reported, never followed.
+                if kind != EntryKind::File {
+                    report
+                        .errors
+                        .push(format!("unreadable installed manifest: {display}"));
+                    continue;
+                }
+                match secure.read_file(&relative) {
+                    Ok(Some(bytes)) => {
+                        match serde_json::from_slice::<InstalledManifest>(&bytes) {
+                            Ok(manifest) => manifests.push((relative, manifest)),
+                            Err(_) => report
+                                .errors
+                                .push(format!("unreadable installed manifest: {display}")),
+                        }
+                    }
+                    Ok(None) => report
+                        .errors
+                        .push(format!("unreadable installed manifest: {display}")),
+                    Err(error) => report.errors.push(format!(
+                        "unreadable installed manifest: {display} ({error})"
+                    )),
+                }
+            }
+        }
+        Some(_) => {
+            return Err(MsvcKitError::Other(format!(
+                "Installed manifests path is not a directory: {:?}",
+                manifests_relative
+            )))
+        }
+    }
 
     let mut empty_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    for (manifest_path, manifest) in manifests {
+    for (manifest_relative, manifest) in manifests {
         if !selection_included(&manifest, selection) {
             continue;
         }
@@ -108,32 +147,40 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
                     continue;
                 }
             };
-            let absolute = root.join(&relative);
-            let meta = match std::fs::symlink_metadata(&absolute) {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match secure.classify_kind(&relative)? {
+                None => {
                     report.already_missing += 1;
                     continue;
                 }
-                Err(error) => return Err(error.into()),
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                report.kept_modified.push(file.path.clone());
-                continue;
+                // A directory or reparse point is not ours to delete; keep it.
+                Some(EntryKind::Reparse) | Some(EntryKind::Dir) => {
+                    report.kept_modified.push(file.path.clone());
+                    continue;
+                }
+                Some(EntryKind::File) => {}
             }
-            let actual = crate::downloader::hash::compute_file_hash(&absolute).await?;
-            if !actual.eq_ignore_ascii_case(&file.sha256) {
-                // The user (or anything else) changed the bytes: this file is
-                // no longer ours to delete.
-                report.kept_modified.push(file.path.clone());
-                continue;
-            }
-            match std::fs::remove_file(&absolute) {
-                Ok(()) => {
+            match remove_recorded_file(&secure, &relative, &file.sha256, None) {
+                Ok(VerifiedRemoval::Removed) => {
                     report.removed += 1;
-                    if let Some(parent) = absolute.parent() {
-                        empty_dirs.insert(parent.to_path_buf());
+                    if let Some(parent) = relative.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            empty_dirs.insert(parent.to_path_buf());
+                        }
                     }
+                }
+                Ok(VerifiedRemoval::Missing) => report.already_missing += 1,
+                Ok(VerifiedRemoval::Modified) | Ok(VerifiedRemoval::NotRegular) => {
+                    report.kept_modified.push(file.path.clone());
+                }
+                Ok(VerifiedRemoval::Substituted) => {
+                    // An active substitution is not a normal "modified file":
+                    // stop instead of continuing to delete under a tree whose
+                    // entries are being swapped.
+                    return Err(MsvcKitError::Other(format!(
+                        "Refusing to continue uninstall: {:?} was substituted while it was \
+                         being removed; the replacement was not deleted",
+                        relative
+                    )));
                 }
                 Err(error) => report
                     .errors
@@ -141,31 +188,35 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
             }
         }
         // Retire this manifest and drop the selection's ownership entries.
-        match std::fs::remove_file(&manifest_path) {
-            Ok(()) => report.manifests_removed.push(
-                manifest_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string(),
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => report
-                .errors
-                .push(format!("failed to remove manifest: {error}")),
+        match secure.classify_kind(&manifest_relative)? {
+            Some(_) => match secure.remove_file(&manifest_relative) {
+                Ok(()) => report.manifests_removed.push(
+                    manifest_relative
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                ),
+                Err(error) => report
+                    .errors
+                    .push(format!("failed to remove manifest: {error}")),
+            },
+            None => {}
         }
         transaction::drop_owner_entries(root, &manifest.install_id)?;
     }
 
-    // Remove now-empty directories, deepest first; stop at the root itself.
+    // Remove now-empty directories, deepest first, one handle-anchored level
+    // at a time; stop at the first non-empty or non-directory entry. The root
+    // itself is never a candidate (relative paths always have a parent).
     let mut dirs: Vec<PathBuf> = empty_dirs.into_iter().collect();
     dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
     for dir in dirs {
         let mut current = dir;
-        while current.starts_with(root) && current != root {
-            match std::fs::remove_dir(&current) {
-                Ok(()) => {}
-                Err(_) => break,
+        while !current.as_os_str().is_empty() {
+            let is_directory = matches!(secure.classify_kind(&current), Ok(Some(EntryKind::Dir)));
+            if !is_directory || secure.remove_empty_dir(&current).is_err() {
+                break;
             }
             match current.parent() {
                 Some(parent) => current = parent.to_path_buf(),
@@ -174,6 +225,30 @@ pub async fn clean_installation(root: &Path, selection: &CleanSelection) -> Resu
         }
     }
     Ok(report)
+}
+
+/// Hash one manifest-recorded file through an opened handle and delete only
+/// that object. The digest read from the handle and the identity captured at
+/// open time are handed to [`SecureRoot::remove_verified_hooked`], so a file
+/// replaced between hashing and deletion is never deleted.
+///
+/// `hook` is a test-only injection point at the deletion boundary.
+fn remove_recorded_file(
+    secure: &SecureRoot,
+    relative: &Path,
+    expected_sha256: &str,
+    hook: Option<&dyn Fn() -> Result<()>>,
+) -> Result<VerifiedRemoval> {
+    let Some(mut opened) = secure.open_read(relative)? else {
+        return Ok(VerifiedRemoval::Missing);
+    };
+    let identity = opened.id;
+    let actual = opened.hash()?;
+    drop(opened);
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Ok(VerifiedRemoval::Modified);
+    }
+    secure.remove_verified_hooked(relative, identity, &actual, hook)
 }
 
 /// Repair a selection from its recorded payloads: verify, then re-run the
@@ -350,3 +425,308 @@ async fn find_cached_payload(
     }
     Ok(None)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::installer::secure_fs::ObjectId;
+    use sha2::{Digest as _, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    fn sha(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hex::encode(hasher.finalize())
+    }
+
+    fn file_link(link: &std::path::Path, target: &std::path::Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (link, target);
+            false
+        }
+    }
+
+    fn dir_link(link: &std::path::Path, target: &std::path::Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (link, target);
+            false
+        }
+    }
+
+    fn open_identity(root: &std::path::Path, relative: &str) -> (ObjectId, String) {
+        let secure = SecureRoot::open(root).unwrap();
+        let mut opened = secure
+            .open_read(std::path::Path::new(relative))
+            .unwrap()
+            .unwrap();
+        let id = opened.id;
+        let hash = opened.hash().unwrap();
+        (id, hash)
+    }
+
+    #[test]
+    fn normal_removal_deletes_exactly_the_verified_object() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path();
+        std::fs::write(root.join("file.txt"), b"payload").unwrap();
+        let (id, hash) = open_identity(root, "file.txt");
+        let secure = SecureRoot::open(root).unwrap();
+
+        let outcome = secure
+            .remove_verified_hooked(std::path::Path::new("file.txt"), id, &hash, None)
+            .unwrap();
+        assert_eq!(outcome, VerifiedRemoval::Removed);
+        assert!(
+            !root.join("file.txt").exists(),
+            "the verified object must be gone"
+        );
+        let remaining: Vec<String> = std::fs::read_dir(root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != ".msvc-kit")
+            .collect();
+        assert!(remaining.is_empty(), "unexpected files: {remaining:?}");
+    }
+
+    #[test]
+    fn removal_keeps_a_file_modified_after_hashing() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path();
+        std::fs::write(root.join("file.txt"), b"original").unwrap();
+        let (id, hash) = open_identity(root, "file.txt");
+        let secure = SecureRoot::open(root).unwrap();
+        let root_for_hook = root.to_path_buf();
+
+        let outcome = secure
+            .remove_verified_hooked(
+                std::path::Path::new("file.txt"),
+                id,
+                &hash,
+                Some(&|| {
+                    std::fs::write(root_for_hook.join("file.txt"), b"tampered")?;
+                    Ok(())
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(outcome, VerifiedRemoval::Modified);
+        assert_eq!(
+            std::fs::read(root.join("file.txt")).unwrap(),
+            b"tampered",
+            "the modified file must be preserved at its original path"
+        );
+    }
+
+    #[test]
+    fn removal_keeps_a_file_replaced_by_a_symlink_after_hashing() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let outside = guard.path().join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        std::fs::write(root.join("file.txt"), b"original").unwrap();
+        let (id, hash) = open_identity(&root, "file.txt");
+        let secure = SecureRoot::open(&root).unwrap();
+        let root_for_hook = root.clone();
+        let outside_for_hook = outside.clone();
+        let swapped = Arc::new(AtomicBool::new(false));
+        let swapped_for_hook = Arc::clone(&swapped);
+
+        let outcome = secure.remove_verified_hooked(
+            std::path::Path::new("file.txt"),
+            id,
+            &hash,
+            Some(&move || {
+                std::fs::remove_file(root_for_hook.join("file.txt"))?;
+                swapped_for_hook.store(
+                    file_link(&root_for_hook.join("file.txt"), &outside_for_hook),
+                    Ordering::SeqCst,
+                );
+                Ok(())
+            }),
+        );
+        if !swapped.load(Ordering::SeqCst) {
+            eprintln!("SKIP: cannot create a file symlink on this host");
+            return;
+        }
+        assert_eq!(outcome.unwrap(), VerifiedRemoval::NotRegular);
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"outside",
+            "the symlink target must never be touched"
+        );
+        assert_eq!(
+            std::fs::read(root.join("file.txt")).unwrap(),
+            b"outside",
+            "the substitution is restored and left in place, not deleted"
+        );
+    }
+
+    #[test]
+    fn removal_is_anchored_when_a_parent_is_swapped_after_pin() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path().join("root");
+        std::fs::create_dir_all(root.join("a").join("b")).unwrap();
+        std::fs::write(root.join("a").join("b").join("file.txt"), b"payload").unwrap();
+        let (id, hash) = open_identity(&root, "a/b/file.txt");
+        let secure = SecureRoot::open(&root).unwrap();
+        let outside = guard.path().join("outside");
+        std::fs::create_dir_all(outside.join("b")).unwrap();
+        std::fs::write(outside.join("sentinel.txt"), b"keep").unwrap();
+        let root_for_hook = root.clone();
+        let outside_for_hook = outside.clone();
+        let swapped = Arc::new(AtomicBool::new(false));
+        let swapped_for_hook = Arc::clone(&swapped);
+
+        let outcome = secure.remove_verified_hooked(
+            std::path::Path::new("a/b/file.txt"),
+            id,
+            &hash,
+            Some(&move || {
+                let moved = root_for_hook.join("a-real");
+                if std::fs::rename(root_for_hook.join("a"), &moved).is_err() {
+                    return Ok(());
+                }
+                swapped_for_hook.store(
+                    dir_link(&root_for_hook.join("a"), &outside_for_hook),
+                    Ordering::SeqCst,
+                );
+                Ok(())
+            }),
+        );
+        if !swapped.load(Ordering::SeqCst) {
+            eprintln!("SKIP: cannot create a directory reparse point");
+            return;
+        }
+        assert_eq!(outcome.unwrap(), VerifiedRemoval::Removed);
+        assert!(
+            !root.join("a-real").join("b").join("file.txt").exists(),
+            "the pinned real directory must lose the verified file"
+        );
+        assert!(
+            !outside.join("b").join("file.txt").exists(),
+            "the delete must never follow the swapped parent"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("sentinel.txt")).unwrap(),
+            b"keep",
+            "the reparse target must be untouched"
+        );
+    }
+
+    #[test]
+    fn removal_detects_identity_substitution_with_identical_bytes() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path();
+        std::fs::write(root.join("file.txt"), b"identical").unwrap();
+        let (id, hash) = open_identity(root, "file.txt");
+        let secure = SecureRoot::open(root).unwrap();
+        let root_for_hook = root.to_path_buf();
+
+        let outcome = secure
+            .remove_verified_hooked(
+                std::path::Path::new("file.txt"),
+                id,
+                &hash,
+                Some(&|| {
+                    std::fs::rename(
+                        root_for_hook.join("file.txt"),
+                        root_for_hook.join("stashed.txt"),
+                    )?;
+                    std::fs::write(root_for_hook.join("file.txt"), b"identical")?;
+                    Ok(())
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(outcome, VerifiedRemoval::Substituted);
+        assert_eq!(
+            std::fs::read(root.join("file.txt")).unwrap(),
+            b"identical",
+            "the replacement is not deleted"
+        );
+        assert_eq!(
+            std::fs::read(root.join("stashed.txt")).unwrap(),
+            b"identical",
+            "the original object is untouched"
+        );
+    }
+
+    #[test]
+    fn removal_reports_missing_and_non_regular_entries() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path();
+        std::fs::create_dir(root.join("directory")).unwrap();
+        std::fs::write(root.join("probe"), b"x").unwrap();
+        let (id, hash) = open_identity(root, "probe");
+        let secure = SecureRoot::open(root).unwrap();
+
+        assert_eq!(
+            secure
+                .remove_verified_hooked(std::path::Path::new("absent"), id, &hash, None)
+                .unwrap(),
+            VerifiedRemoval::Missing
+        );
+        assert_eq!(
+            secure
+                .remove_verified_hooked(std::path::Path::new("directory"), id, &hash, None)
+                .unwrap(),
+            VerifiedRemoval::NotRegular
+        );
+        assert!(root.join("directory").is_dir(), "the directory must survive");
+    }
+
+    #[test]
+    fn remove_recorded_file_deletes_matching_bytes_and_keeps_drift() {
+        let guard = tempfile::tempdir().unwrap();
+        let root = guard.path();
+        std::fs::write(root.join("file.txt"), b"payload").unwrap();
+        let secure = SecureRoot::open(root).unwrap();
+        let hash = sha(b"payload");
+
+        assert_eq!(
+            remove_recorded_file(&secure, std::path::Path::new("file.txt"), &hash, None).unwrap(),
+            VerifiedRemoval::Removed
+        );
+        assert!(!root.join("file.txt").exists());
+
+        std::fs::write(root.join("file.txt"), b"changed").unwrap();
+        assert_eq!(
+            remove_recorded_file(&secure, std::path::Path::new("file.txt"), &hash, None).unwrap(),
+            VerifiedRemoval::Modified
+        );
+        assert_eq!(
+            std::fs::read(root.join("file.txt")).unwrap(),
+            b"changed",
+            "drifted bytes are preserved"
+        );
+    }
+}
+
