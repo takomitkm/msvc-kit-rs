@@ -909,3 +909,101 @@ pub(super) fn copy_contents(source: &mut SecureFile, target: &mut SecureFile) ->
 pub(super) fn copy_mode(_mode: Option<u32>, _target: &SecureFile) -> Result<()> {
     Ok(())
 }
+
+#[cfg(all(test, windows))]
+mod lifetime_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// Every early-return path in `open_child_file` must release the handle it
+    /// acquired. We prove this by making the metadata inspection fail after a
+    /// successful open and asserting the OS handle is closed (so the file can
+    /// be deleted).
+    #[test]
+    fn open_child_file_releases_handle_when_metadata_inspection_fails() {
+        let guard = tempfile::tempdir().unwrap();
+        // A directory makes `standard_of(...).Directory` true, which is the
+        // early return after the tag check.
+        std::fs::create_dir(guard.path().join("dir")).unwrap();
+        let parent = open_root(guard.path()).unwrap();
+
+        let error = open_child_file(
+            &parent,
+            &OsString::from("dir"),
+            Path::new("dir"),
+            FILE_GENERIC_READ,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("as a file"),
+            "unexpected error: {error}"
+        );
+        // If the handle leaked, the directory would remain locked and this
+        // remove would fail with access denied.
+        std::fs::remove_dir(guard.path().join("dir")).unwrap();
+    }
+
+    /// A reparse point at the final component must close its handle on the
+    /// error path, not leak it.
+    #[test]
+    fn open_child_file_releases_handle_for_a_reparse_point() {
+        let guard = tempfile::tempdir().unwrap();
+        let outside = guard.path().join("outside.txt");
+        std::fs::write(&outside, b"x").unwrap();
+        let link = guard.path().join("link.txt");
+        let created = std::os::windows::fs::symlink_file(&outside, &link).is_ok();
+        if !created {
+            eprintln!("SKIP: cannot create a file symlink on this host");
+            return;
+        }
+        let parent = open_root(guard.path()).unwrap();
+        let error = open_child_file(
+            &parent,
+            &OsString::from("link.txt"),
+            Path::new("link.txt"),
+            FILE_GENERIC_READ,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("reparse point"),
+            "unexpected error: {error}"
+        );
+        std::fs::remove_file(&link).unwrap();
+    }
+
+    /// `remove_verified` must not leak the handle it opened for verification
+    /// when the digest does not match (the Modified path).
+    #[test]
+    fn remove_verified_releases_handle_on_modified() {
+        let guard = tempfile::tempdir().unwrap();
+        std::fs::write(guard.path().join("file.txt"), b"original").unwrap();
+        let parent = open_root(guard.path()).unwrap();
+        let (handle, _) = nt_create(
+            &parent,
+            &OsString::from("file.txt"),
+            FILE_GENERIC_READ | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        );
+        let id = id_of(handle).unwrap();
+        unsafe { CloseHandle(handle) };
+
+        let outcome = remove_verified(
+            &parent,
+            &OsString::from("file.txt"),
+            Path::new("file.txt"),
+            id,
+            "deadbeef",
+        )
+        .unwrap();
+        assert_eq!(outcome, VerifiedRemoval::Modified);
+        // If the handle leaked, deleting the file would fail with sharing
+        // violation.
+        std::fs::remove_file(guard.path().join("file.txt")).unwrap();
+    }
+}
