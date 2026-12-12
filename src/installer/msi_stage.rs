@@ -14,61 +14,102 @@
 //! the install root, so the transaction guarantees are unchanged; only the
 //! external `msiexec` write target is shorter.
 //!
-//! The workspace name is deliberately tiny (`m` + 8 hex digits) so that even a
-//! long `%TEMP%` leaves enough room for the SDK's deepest paths.
+//! The workspace name is deliberately tiny (`m` plus the `tempfile` random
+//! suffix) so that even a long `%TEMP%` leaves enough room for the SDK's
+//! deepest paths.
+//!
+//! # Threat assumptions
+//!
+//! The workspace lives outside the install root because `msiexec` cannot be
+//! handle-anchored and enforces the 260-character `MAX_PATH` limit. It is
+//! therefore **not** treated as trusted:
+//!
+//! - creation uses `tempfile` (an exclusively created, random name), so a
+//!   pre-existing entry is never reused;
+//! - the extracted tree is read back through [`SecureRoot`]: every directory
+//!   is opened relative to its parent handle with no-replace-point semantics,
+//!   every file is opened and hashed through a handle, and a reparse point
+//!   anywhere in the tree is refused;
+//! - cleanup is a handle-anchored recursive delete that unlinks reparse
+//!   children instead of following them.
+//!
+//! Residual assumption: another process running as the same user can write
+//! under `%TEMP%`. Such a process can substitute entries or make the import
+//! fail, but it cannot redirect the import into the install root (everything
+//! written there is created through the pinned destination handles) or make
+//! cleanup delete anything outside the workspace (reparse points are refused
+//! or unlinked, never followed).
 
-use std::io::Read as _;
 use std::path::Path;
-#[cfg(windows)]
-use std::path::PathBuf;
-#[cfg(windows)]
-use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(windows)]
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{MsvcKitError, Result};
 
 #[cfg(any(windows, test))]
-use super::secure_fs::SecureRoot;
+use super::secure_fs::{EntryKind, SecureRoot};
 
 /// Per-extraction workspace under the user temp directory.
 ///
-/// The directory is removed on drop (best effort): even a failed MSI leaves
-/// only an empty or partial temp tree behind, never anything inside the
-/// install root.
+/// The workspace's parent directory stays open for the workspace lifetime, so
+/// cleanup cannot be redirected by a path substitution under `%TEMP%`.
 #[cfg(windows)]
-struct Workspace(PathBuf);
+struct Workspace {
+    parent: SecureRoot,
+    name: std::ffi::OsString,
+    path: std::path::PathBuf,
+}
 
 #[cfg(windows)]
 impl Drop for Workspace {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // Handle-anchored: a reparse point planted at the workspace name is
+        // unlinked as a link (or refused), never traversed, and the delete
+        // cannot escape the opened temp directory.
+        if let Err(error) = self.parent.remove_dir_all(Path::new(&self.name)) {
+            tracing::warn!(
+                "failed to remove the MSI extraction workspace {:?}: {}",
+                self.path,
+                error
+            );
+        }
     }
 }
 
 #[cfg(windows)]
 fn create_workspace() -> Result<Workspace> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    for _ in 0..16 {
-        let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos() as u64)
-            .unwrap_or_default();
-        let mut seed = nanos
-            ^ (u64::from(std::process::id()) << 32)
-            ^ sequence.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        seed ^= seed >> 33;
-        let path = std::env::temp_dir().join(format!("m{:08x}", seed as u32));
-        match std::fs::create_dir(&path) {
-            Ok(()) => return Ok(Workspace(path)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err(MsvcKitError::Other(
-        "could not create a short MSI extraction workspace under the temp directory".to_string(),
-    ))
+    let temp = std::env::temp_dir();
+    // Anchor the temp directory once; cleanup uses this handle, not a path.
+    let parent = SecureRoot::open(&temp).map_err(|error| {
+        MsvcKitError::Other(format!(
+            "cannot open the MSI extraction temp directory {:?}: {error}",
+            temp
+        ))
+    })?;
+    // `tempfile` creates the name exclusively with a random suffix, so a
+    // concurrent process cannot preseed the workspace with arbitrary content.
+    let directory = tempfile::Builder::new()
+        .prefix("m")
+        .tempdir_in(&temp)
+        .map_err(|error| {
+            MsvcKitError::Other(format!(
+                "could not create a short MSI extraction workspace under {:?}: {error}",
+                temp
+            ))
+        })?;
+    let path = directory.keep();
+    let name = path
+        .file_name()
+        .ok_or_else(|| {
+            MsvcKitError::Other(format!(
+                "MSI extraction workspace has no file name: {:?}",
+                path
+            ))
+        })?
+        .to_os_string();
+    Ok(Workspace {
+        parent,
+        name,
+        path,
+    })
 }
 
 /// Extract one MSI payload into a short temp workspace, then import the tree
@@ -95,9 +136,12 @@ pub(crate) async fn extract_msi_into_secure(
 /// Import an extracted file tree into `destination` through the secure root.
 ///
 /// The source tree lives outside the install root (a temp workspace) and is
-/// walked with plain `std::fs`: it was created by us and contains no paths
-/// long enough to matter. Every write into the install root is done through
-/// [`SecureRoot`], which pins directory handles and refuses reparse points.
+/// walked through its own [`SecureRoot`] anchor: directory entries are
+/// listed without following reparse points, files are opened through a
+/// parent-relative no-follow handle, and every write into the install root is
+/// created relative to a pinned destination parent handle. A concurrent
+/// process can therefore make the import fail closed, but it cannot make the
+/// import read through a junction or write outside the destination tree.
 ///
 /// Existing destination files are truncated and replaced, matching the
 /// previous behavior of extracting every payload of a package into the same
@@ -108,69 +152,62 @@ pub(crate) fn import_extracted_tree(
     destination: &Path,
     source: &Path,
 ) -> Result<()> {
-    import_dir(secure, destination, source, Path::new(""))
+    let source_root = SecureRoot::open(source).map_err(|error| {
+        MsvcKitError::Other(format!(
+            "cannot anchor the MSI extraction output {:?}: {error}",
+            source
+        ))
+    })?;
+    import_dir(secure, destination, &source_root, Path::new(""))
 }
 
 #[cfg(any(windows, test))]
-fn import_dir(secure: &SecureRoot, destination: &Path, source: &Path, prefix: &Path) -> Result<()> {
-    let mut entries = std::fs::read_dir(source)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
+fn import_dir(
+    secure: &SecureRoot,
+    destination: &Path,
+    source: &SecureRoot,
+    prefix: &Path,
+) -> Result<()> {
+    let mut entries = source.list_dir(prefix)?;
+    entries.sort_by_key(|(name, _)| name.clone());
 
-    for entry in entries {
-        let relative = prefix.join(entry.file_name());
-        let entry_path = entry.path();
-        let metadata = std::fs::symlink_metadata(&entry_path)?;
-        if is_reparse_point(&metadata) {
-            return Err(MsvcKitError::Other(format!(
-                "Refusing MSI extraction output that contains a reparse point: {:?}",
-                entry_path
-            )));
-        }
-        if metadata.is_dir() {
-            secure.ensure_dir(&destination.join(&relative))?;
-            import_dir(secure, destination, &entry_path, &relative)?;
-        } else if metadata.is_file() {
-            copy_file(secure, &destination.join(&relative), &entry_path)?;
-        } else {
-            return Err(MsvcKitError::Other(format!(
-                "Refusing MSI extraction output that is not a file or directory: {:?}",
-                entry_path
-            )));
+    for (name, kind) in entries {
+        let relative = prefix.join(&name);
+        match kind {
+            EntryKind::Dir => {
+                secure.ensure_dir(&destination.join(&relative))?;
+                import_dir(secure, destination, source, &relative)?;
+            }
+            EntryKind::File => {
+                let mut input = source.open_read(&relative)?.ok_or_else(|| {
+                    MsvcKitError::Other(format!(
+                        "MSI extraction output vanished during import: {:?}",
+                        relative
+                    ))
+                })?;
+                let mut output = secure.create_file_replacing(&destination.join(&relative))?;
+                let mut buffer = vec![0u8; 1024 * 1024];
+                loop {
+                    let read = input.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    output.write_all(&buffer[..read])?;
+                }
+                // The staged file is hashed immediately after extraction
+                // (G-3); make the bytes visible before the hash so a crash
+                // cannot record a partial file as the committed digest.
+                output.sync_all()?;
+            }
+            EntryKind::Reparse => {
+                return Err(MsvcKitError::Other(format!(
+                    "Refusing MSI extraction output that contains a reparse point: {:?}",
+                    relative
+                )))
+            }
         }
     }
     Ok(())
-}
-
-#[cfg(any(windows, test))]
-fn copy_file(secure: &SecureRoot, destination: &Path, source: &Path) -> Result<()> {
-    let mut input = std::fs::File::open(source)?;
-    let mut output = secure.create_file_replacing(destination)?;
-    let mut buffer = vec![0u8; 1024 * 1024];
-    loop {
-        let read = input.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        output.write_all(&buffer[..read])?;
-    }
-    // The staged file is hashed immediately after extraction (G-3); make the
-    // bytes visible before the hash so a crash cannot record a partial file
-    // as the committed digest.
-    output.sync_all()?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    metadata.file_type().is_symlink()
 }
 
 #[cfg(test)]
@@ -265,7 +302,7 @@ mod tests {
     fn workspace_is_short_and_removed_on_drop() {
         let workspace = create_workspace().unwrap();
         let name = workspace
-            .0
+            .path
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap()
@@ -274,9 +311,38 @@ mod tests {
             name.len() <= 12,
             "workspace name must stay short for MAX_PATH: {name}"
         );
-        let path = workspace.0.clone();
+        let path = workspace.path.clone();
         assert!(path.is_dir());
         drop(workspace);
         assert!(!path.exists(), "workspace was not removed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_cleanup_unlinks_reparse_children_without_following_them() {
+        let workspace = create_workspace().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("sentinel.txt"), b"keep").unwrap();
+        let link = workspace.path.join("link");
+        let created = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if !created {
+            eprintln!("SKIP: could not create a junction on this host");
+            return;
+        }
+        let path = workspace.path.clone();
+        drop(workspace);
+        assert!(!path.exists(), "the workspace itself must be removed");
+        assert_eq!(
+            std::fs::read(outside.path().join("sentinel.txt")).unwrap(),
+            b"keep",
+            "the junction target must not be touched"
+        );
     }
 }
