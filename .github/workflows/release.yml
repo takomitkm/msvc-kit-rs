@@ -215,10 +215,10 @@ jobs:
           if (-not (Test-Path $pdb)) { throw "missing Release PDB: $pdb (debug symbols were not generated)" }
           if ((Get-Item $pdb).Length -le 0) { throw "Release PDB is empty: $pdb" }
 
-          # Fail the release if the PDB does not match the EXE or is a stub.
-          # The checker writes its verdict to stderr; leave stderr inherited
-          # (no `2>&1` pipe) so pwsh 7 does not turn those lines into terminating
-          # ErrorRecords, and assert the exit code explicitly instead.
+          # pwsh 7.3+ escalates any native non-zero exit into a terminating
+          # error under $ErrorActionPreference='Stop'; disable that here so the
+          # explicit exit-code assertion below gives a clear failure message.
+          $PSNativeCommandUseErrorActionPreference = $false
           python scripts/symbols_check.py --exe $exe --pdb $pdb --json "$env:RUNNER_TEMP/symbols-report.json"
           $symbolsExit = $LASTEXITCODE
           if ($symbolsExit -ne 0) {

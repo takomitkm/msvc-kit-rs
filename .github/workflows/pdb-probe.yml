@@ -65,8 +65,10 @@ jobs:
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR = "$env:RUNNER_TEMP/target-baseline"
-          # Do NOT pipe or redirect stderr: pwsh turns native stderr lines into
-          # error records and the step fails even when we handle $LASTEXITCODE.
+          # pwsh 7.3+ escalates any native non-zero exit to a terminating error
+          # when $ErrorActionPreference='Stop'. Disable that for this call so
+          # we can assert the expected exit code ourselves.
+          $PSNativeCommandUseErrorActionPreference = $false
           python scripts/symbols_check.py `
             --exe "$env:CARGO_TARGET_DIR/release/msvc-kit.exe" `
             --json "$env:RUNNER_TEMP/baseline-report.json"
