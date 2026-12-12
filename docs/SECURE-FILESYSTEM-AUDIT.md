@@ -435,23 +435,87 @@ handle-anchored:
     tag, directory flag, digest and file id through that handle, then deletes
     exactly that handle with `FileDispositionInformation`. A name substitution
     after the open cannot redirect the delete.
-  - **Unix** (no delete-by-descriptor primitive) first atomically captures the
-    name into a private `.msvc-kit/clean-quarantine/` directory with a
-    no-replace rename (same filesystem, pinned parent), verifies the captured
-    object's digest and identity, and unlinks only that object. A modified,
-    substituted, non-regular or missing entry is restored to its original
-    name with a no-replace rename and reported as kept, never deleted. This is
-    why the no-replace rename primitive is mandatory: it is what allows a
-    failed verification to restore the captured entry without overwriting
-    whatever replaced it. Platforms without the primitive fail closed before
-    anything is moved.
+  - **Unix** (no delete-by-descriptor primitive) first writes a capture marker
+    (`CAPTURE.json`, recording the original path and the verified digest) and
+    *then* atomically captures the name into a private `.msvc-kit/clean-quarantine/`
+    run directory with a no-replace rename (same filesystem, pinned parent),
+    verifies the captured object's digest and identity, and unlinks only that
+    object. A modified, substituted, non-regular or missing entry is restored
+    to its original name with a no-replace rename and reported as kept, never
+    deleted. This is why the no-replace rename primitive is mandatory: it is
+    what allows a failed verification to restore the captured entry without
+    overwriting whatever replaced it. Platforms without the primitive fail
+    closed before anything is moved.
+  - **Quarantine is failure-safe (P1).** The write-ahead marker means every
+    outcome is recoverable: a crash or I/O error after the marker but before
+    the rename leaves a marker-only run directory (cleaned on the next run);
+    a crash after the rename leaves marker + item, which `recover_quarantine`
+    restores to the original path with a no-replace rename. The original
+    `remove_verified_captured` propagated `?` *after* the capture (on
+    classify/open/hash/unlink), so any such error stranded the captured object
+    in the quarantine with the original name gone. Now a verification failure
+    first restores the captured entry (`restore_or_recover`); only when the
+    restore itself is impossible (e.g. the original name was re-occupied by a
+    different object) is the entry left in the quarantine *with its marker* and
+    a recoverable error surfaced. `clean_installation` runs `recover_quarantine`
+    before any new deletion so a stranded object is never overwritten.
 - Empty-directory cleanup is parent-handle-relative, deepest-first, and never
   recursive; a directory that still contains an unrecorded file (or is a
   shared parent) is left alone.
 - Modified files, unrecorded files, symlinks, directories and missing files
-  are kept and reported exactly as before; `--all`/component scoping,
-  manifest retirement and ownership-index update (`drop_owner_entries`) are
-  unchanged.
+  are kept and reported exactly as before; `--all`/component scoping is
+  unchanged. The ownership model and the failure semantics, however, were
+  **rewritten** (P1) — see §8f.
+
+### 8f. Ownership identity, shared-file survival, and cleanup failure semantics (P1)
+
+Three P1 defects in the cleanup state machine were fixed. They are interlocked,
+so they are described together.
+
+**Install-scoped ownership claims.** The v1 ownership index documented
+`OwnershipEntry.owners` as "install IDs" but the commit path stored **package
+IDs** there, and `drop_owner_entries` filtered `owners` by `install_id` — a
+permanent no-op, so claims were never removed and a shared file's real owner
+was never identifiable. The index is now `msvc-kit.ownership.v2`: each entry
+carries `claims: [{install_id, package_ids}]` plus an `unresolved` flag. A
+commit adds/updates **this install's** claim (keyed by transaction id); a clean
+drops **this install's** claim and, only when no other install claims the path
+and the recorded bytes still match, deletes the file. `package_ids` is retained
+inside each claim for provenance, so the historical meaning is not lost.
+
+**v1 → v2 migration.** A v1 index is never reinterpreted as install ownership
+(its `owners` are package IDs). On the first load, `migrate_ownership_v1_secure`
+reconstructs claims from the installed manifests (the authoritative per-install
+record: one claim `{install_id: manifest.install_id, package_ids: file.owners}`
+per recorded file). A v1 entry that no manifest covers has an unrecoverable
+owner and is marked `unresolved` — protected from deletion until a human
+resolves it. Migration never deletes an entry and is its own atomic commit: the
+reconstructed v2 index is persisted at load time, so a caller that migrates and
+then returns early still leaves a durable v2 index.
+
+**Shared files survive a partial uninstall.** Before any deletion, `clean_one_manifest`
+consults the index: if another install still claims the path, the file is kept,
+reported in `CleanReport::kept_shared`, and only this install's claim is dropped.
+The last claim gone (and bytes matching) is what permits deletion. A file whose
+bytes drifted is kept (`kept_modified`) and its claim dropped (the current bytes
+are no longer the installer's to own).
+
+**A failed cleanup must not report success.** Each manifest's resolution is
+tracked as `ResolvedClean { claims_dropped, ready_to_retire, had_failure }` and
+recorded in a per-install cleanup journal
+(`.msvc-kit/cleanup/cleanup-<install-id>.json`, `msvc-kit.cleanup.v1`). The
+manifest is retired **only** after the ownership-index write succeeds. An
+operational failure (I/O error, ownership-write failure, manifest-retirement
+failure) or an `unresolved` entry: (a) never retires the manifest, (b) drops
+only the claims that resolved safely, (c) records the install in
+`CleanReport::incomplete`, and (d) leaves a cleanup journal describing the
+partial state. A later clean retries and converges.
+
+Tests: `tests/maintenance_tests.rs` (shared-file survival across installs,
+modified/unresolved/missing/failed-file retention, ownership-index write failure
+does not report success, manifest-retirement failure reported, v1→v2 claim
+reconstruction, orphaned v1 entry marked unresolved) and the Unix quarantine
+recovery tests in `secure_fs::tests`.
 
 The race tests at §7 for the transaction primitives extend to the cleanup
 boundary: see `maintenance::tests::*` (file replaced between hashing and
