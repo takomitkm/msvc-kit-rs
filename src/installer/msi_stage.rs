@@ -122,11 +122,11 @@ pub(crate) async fn extract_msi_into_secure(
     let workspace = create_workspace()?;
     super::extractor::extract_msi_with_progress(
         msi,
-        &workspace.0,
+        &workspace.path,
         super::extractor::inner_progress_enabled(),
     )
     .await?;
-    import_extracted_tree(secure, destination, &workspace.0)
+    import_extracted_tree(secure, destination, &workspace.path)
 }
 
 /// Import an extracted file tree into `destination` through the secure root.
