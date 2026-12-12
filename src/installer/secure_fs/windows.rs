@@ -933,8 +933,14 @@ mod lifetime_tests {
     #[test]
     fn open_child_file_releases_handle_when_metadata_inspection_fails() {
         let guard = tempfile::tempdir().unwrap();
-        // A directory makes `standard_of(...).Directory` true, which is the
-        // early return after the tag check.
+        // The handle must be opened first (so it is genuinely owned), then the
+        // post-open `standard_of(...).Directory` check (windows.rs:413) is the
+        // early return we exercise. Passing FILE_NON_DIRECTORY_FILE would make
+        // the *open* itself fail in the kernel with STATUS_OBJECT_TYPE_MISMATCH
+        // before any handle is acquired, so the Directory check — and the
+        // handle-close-on-error this test proves — would never run. Open the
+        // directory without that flag; the function then refuses to treat it as
+        // a file and drops the owned handle.
         std::fs::create_dir(guard.path().join("dir")).unwrap();
         let parent = open_root(guard.path()).unwrap();
 
@@ -944,7 +950,7 @@ mod lifetime_tests {
             Path::new("dir"),
             FILE_GENERIC_READ,
             FILE_OPEN,
-            FILE_NON_DIRECTORY_FILE,
+            0,
         )
         .unwrap_err();
         assert!(
