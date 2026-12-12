@@ -1,7 +1,9 @@
 name: PDB audit probe
 
 # Temporary fork-only validation workflow. Runs the exact same toolchain and
-# host as release.yml (windows-latest + MSVC + rustup-managed stable).
+# host as release.yml (windows-latest + MSVC + rustup-managed stable), proves
+# the baseline profile produces an unusable PDB, and exercises the release
+# job's verify+stage+manifest+zip logic end to end.
 on:
   workflow_dispatch:
 
@@ -45,7 +47,10 @@ jobs:
           cargo -V
           rustup show active-toolchain
           rustup target list --installed
-          where.exe link
+
+      - name: Run checker self-test
+        shell: pwsh
+        run: python scripts/symbols_check.py --self-test
 
       # ---- Baseline arm: reproduce the old release profile exactly ----------
       - name: Build with BASELINE release semantics (debug=0, strip=symbols)
@@ -56,15 +61,16 @@ jobs:
             --config 'profile.release.debug=0' `
             --config 'profile.release.strip="symbols"'
 
-      - name: Inspect BASELINE EXE/PDB
+      - name: Assert BASELINE PDB is rejected as a stub
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR = "$env:RUNNER_TEMP/target-baseline"
-          Get-ChildItem "$env:CARGO_TARGET_DIR/release/*.pdb" | Select-Object Name,Length
           python scripts/symbols_check.py `
             --exe "$env:CARGO_TARGET_DIR/release/msvc-kit.exe" `
             --json "$env:RUNNER_TEMP/baseline-report.json" | Tee-Object "$env:RUNNER_TEMP/baseline-report.txt"
-          Write-Host "BASELINE symbols_check exit=$LASTEXITCODE"
+          $rc = $LASTEXITCODE
+          Write-Host "BASELINE symbols_check exit=$rc (expect 3 = pdb_stub)"
+          if ($rc -ne 3) { throw "expected baseline PDB to be rejected as stub (exit 3), got $rc" }
 
       # ---- Proposed arm: current HEAD profile (debug=2, strip=false) --------
       - name: Build with PROPOSED release profile
@@ -73,15 +79,48 @@ jobs:
           $env:CARGO_TARGET_DIR = "$env:RUNNER_TEMP/target-proposed"
           vx cargo build --release --locked
 
-      - name: Inspect PROPOSED EXE/PDB
+      - name: Assert PROPOSED PDB passes
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR = "$env:RUNNER_TEMP/target-proposed"
-          Get-ChildItem "$env:CARGO_TARGET_DIR/release/*.pdb" | Select-Object Name,Length
           python scripts/symbols_check.py `
             --exe "$env:CARGO_TARGET_DIR/release/msvc-kit.exe" `
             --json "$env:RUNNER_TEMP/proposed-report.json" | Tee-Object "$env:RUNNER_TEMP/proposed-report.txt"
-          Write-Host "PROPOSED symbols_check exit=$LASTEXITCODE"
+          $rc = $LASTEXITCODE
+          Write-Host "PROPOSED symbols_check exit=$rc (expect 0 = ok)"
+          if ($rc -ne 0) { throw "proposed PDB failed verification (exit $rc)" }
+
+      # ---- Exercise the exact release staging block --------------------------
+      - name: Stage symbols exactly as release.yml will
+        shell: pwsh
+        env:
+          RELEASE_TAG: v0.2.23-probe
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CARGO_TARGET_DIR = "$env:RUNNER_TEMP/target-proposed"
+          $exe = "$env:CARGO_TARGET_DIR/release/msvc-kit.exe"
+          $pdb = "$env:CARGO_TARGET_DIR/release/msvc_kit.pdb"
+          if (-not (Test-Path $exe)) { throw "missing release EXE: $exe" }
+          if (-not (Test-Path $pdb)) { throw "missing Release PDB: $pdb" }
+          $tag = $env:RELEASE_TAG
+          $commit = git rev-parse HEAD
+          $stage = Join-Path $env:RUNNER_TEMP 'symbols'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe "$env:RUNNER_TEMP/msvc-kit-x86_64-windows.exe"
+          Copy-Item $pdb (Join-Path $stage 'msvc_kit.pdb')
+          Copy-Item 'scripts/symbols_README.md' (Join-Path $stage 'README.md')
+          python scripts/symbols_manifest.py `
+            --exe "$env:RUNNER_TEMP/msvc-kit-x86_64-windows.exe" `
+            --pdb (Join-Path $stage 'msvc_kit.pdb') `
+            --tag $tag --sha $commit --target x86_64-pc-windows-msvc `
+            --rustc "$env:RUNNER_TEMP/rustc-vv.txt" `
+            --output (Join-Path $stage 'SYMBOLS-MANIFEST.json')
+          Compress-Archive -Path (Join-Path $stage '*') `
+            -DestinationPath "$env:RUNNER_TEMP/msvc-kit-x86_64-windows-debug-symbols.zip"
+          Write-Host '=== symbols zip contents ==='
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [IO.Compression.ZipFile]::OpenRead("$env:RUNNER_TEMP/msvc-kit-x86_64-windows-debug-symbols.zip").Entries |
+            ForEach-Object { "{0} {1}" -f $_.Name, $_.Length }
 
       - name: Run existing test suite (proposed profile)
         shell: pwsh
@@ -99,6 +138,5 @@ jobs:
             ${{ runner.temp }}/baseline-report.txt
             ${{ runner.temp }}/proposed-report.json
             ${{ runner.temp }}/proposed-report.txt
-            ${{ runner.temp }}/target-baseline/release/*.pdb
-            ${{ runner.temp }}/target-proposed/release/*.pdb
+            ${{ runner.temp }}/msvc-kit-x86_64-windows-debug-symbols.zip
           if-no-files-found: error
