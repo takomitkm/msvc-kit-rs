@@ -179,6 +179,16 @@ jobs:
       - name: Build the clean, locked release tag
         env:
           RELEASE_TAG: ${{ needs.release-please.outputs.tag_name || needs.check-tag.outputs.tag_name }}
+          # Windows MSVC-only Release profile overrides. Cargo reads profile
+          # settings from CARGO_PROFILE_<name>_<KEY> config environment variables
+          # with precedence over Cargo.toml; scripts/release.py passes this
+          # environment through to `vx cargo build --locked --release`. See
+          # https://doc.rust-lang.org/cargo/reference/config.html#environment-variables
+          # and https://doc.rust-lang.org/cargo/reference/profiles.html.
+          # strip="none" is Cargo's string form of `strip = false`.
+          CARGO_PROFILE_RELEASE_DEBUG: '2'
+          CARGO_PROFILE_RELEASE_STRIP: 'none'
+          CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: 'packed'
         run: python scripts/release.py build --tag "$env:RELEASE_TAG"
 
       - name: Verify and stage EXE + detached PDB
@@ -188,22 +198,23 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = 'target/release/msvc-kit.exe'
-          # MSVC names the PDB after the crate (`msvc_kit.pdb`), not the binary.
-          $pdb = 'target/release/msvc_kit.pdb'
           if (-not (Test-Path $exe)) { throw "missing release EXE: $exe" }
-          if (-not (Test-Path $pdb)) { throw "missing Release PDB: $pdb (debug symbols were not generated)" }
-          if ((Get-Item $pdb).Length -le 0) { throw "Release PDB is empty: $pdb" }
 
-          # Fail the release if the PDB does not match the EXE or is a stub.
-          # pwsh 7.3+ escalates any native non-zero exit into a terminating error
-          # under $ErrorActionPreference='Stop'; disable that here so the
-          # explicit exit-code assertion below gives a clear failure message.
+          # Read and validate the PDB filename from the EXE's RSDS record. The
+          # verifier rejects path traversal and explicit filenames that differ
+          # from the recorded basename; no assumed `msvc_kit.pdb` fallback.
           $PSNativeCommandUseErrorActionPreference = $false
-          python scripts/symbols_check.py --exe $exe --pdb $pdb --json "$env:RUNNER_TEMP/symbols-report.json"
+          python scripts/symbols_check.py --exe $exe --json "$env:RUNNER_TEMP/symbols-report.json"
           $symbolsExit = $LASTEXITCODE
           if ($symbolsExit -ne 0) {
             throw "Detached PDB verification failed (symbols_check exit $symbolsExit); refusing to publish Release artifacts"
           }
+          $report = Get-Content "$env:RUNNER_TEMP/symbols-report.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          $pdb = $report.pdb
+          $pdbName = $report.expected_pdb_name
+          if (-not $pdb -or -not $pdbName) { throw 'PDB report is missing verified pdb/expected_pdb_name' }
+          if (-not (Test-Path $pdb)) { throw "missing Release PDB: $pdb (debug symbols were not generated)" }
+          if ((Get-Item $pdb).Length -le 0) { throw "Release PDB is empty: $pdb" }
 
           $tag = $env:RELEASE_TAG
           if (-not $tag) { throw 'RELEASE_TAG is empty' }
@@ -213,14 +224,18 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP 'symbols'
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item $exe "$env:RUNNER_TEMP/msvc-kit-x86_64-windows.exe"
-          Copy-Item $pdb (Join-Path $stage 'msvc_kit.pdb')
+          Copy-Item $pdb (Join-Path $stage $pdbName)
           Copy-Item 'scripts/symbols_README.md' (Join-Path $stage 'README.md')
           python scripts/symbols_manifest.py `
             --exe "$env:RUNNER_TEMP/msvc-kit-x86_64-windows.exe" `
-            --pdb (Join-Path $stage 'msvc_kit.pdb') `
+            --pdb (Join-Path $stage $pdbName) `
             --tag $tag --sha $commit --target x86_64-pc-windows-msvc `
             --rustc "$env:RUNNER_TEMP/rustc-version.txt" `
             --output (Join-Path $stage 'SYMBOLS-MANIFEST.json')
+          $manifestExit = $LASTEXITCODE
+          if ($manifestExit -ne 0) {
+            throw "Symbol manifest generation failed (symbols_manifest exit $manifestExit); refusing to publish Release artifacts"
+          }
           Compress-Archive -Path (Join-Path $stage '*') `
             -DestinationPath "$env:RUNNER_TEMP/msvc-kit-x86_64-windows-debug-symbols.zip"
 
