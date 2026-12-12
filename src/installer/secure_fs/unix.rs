@@ -129,15 +129,34 @@ fn open_file(
     mode: rustix::fs::Mode,
     path: &Path,
 ) -> Result<Option<std::fs::File>> {
-    // O_NONBLOCK keeps a FIFO from blocking the open; it is inert for regular
-    // files. O_NOFOLLOW refuses a symlink at the final component.
-    let flags = flags | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NOFOLLOW;
+    // O_NONBLOCK keeps the open of an unexpected FIFO from blocking (it is
+    // inert for regular files and directories); O_NOFOLLOW refuses a symlink
+    // at the final component. Callers still validate the *opened object* with
+    // fstat, because O_NOFOLLOW cannot reject a FIFO or device node.
+    let flags = flags
+        | rustix::fs::OFlags::CLOEXEC
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::NONBLOCK;
     match rustix::fs::openat(parent.0.as_fd(), name.as_os_str(), flags, mode) {
         Ok(fd) => Ok(Some(std::fs::File::from(fd))),
         Err(error) if error == rustix::io::Errno::NOENT => Ok(None),
         Err(error) if error == rustix::io::Errno::LOOP => Err(reparse(path)),
         Err(error) => Err(plain(error)),
     }
+}
+
+/// Reject special files (FIFOs, sockets, device nodes) and directories where
+/// an ordinary file is required. This checks the object that was actually
+/// opened (`fstat` on the descriptor), never a preceding path lookup.
+fn require_regular(file: &std::fs::File, action: &str, path: &Path) -> Result<()> {
+    let stat = rustix::fs::fstat(file).map_err(plain)?;
+    if !rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() {
+        return Err(MsvcKitError::Other(format!(
+            "Refusing to {action} {:?}: it is not a regular file",
+            path
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn open_file_read(
@@ -256,6 +275,9 @@ pub(super) fn open_file_append(
     else {
         return Err(missing(path));
     };
+    // A FIFO or device node at the journal path must be rejected, not written
+    // to. This is the authoritative check: it inspects the opened object.
+    require_regular(&file, "append to", path)?;
     let stat = rustix::fs::fstat(&file).map_err(plain)?;
     let id = stat_id(&stat);
     Ok(SecureFile { file, id })
@@ -266,14 +288,18 @@ pub(super) fn open_lock_file(
     name: &OsString,
     path: &Path,
 ) -> Result<std::fs::File> {
-    open_file(
+    let file = open_file(
         parent,
         name,
         rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CREATE,
         rustix::fs::Mode::from_raw_mode(0o644),
         path,
     )?
-    .ok_or_else(|| missing(path))
+    .ok_or_else(|| missing(path))?;
+    // A lock file must be an ordinary file: locking a FIFO, socket or device
+    // is not a lock and must fail closed.
+    require_regular(&file, "lock", path)?;
+    Ok(file)
 }
 
 /// Whether this platform exposes an atomic "rename only if the destination
@@ -686,6 +712,142 @@ mod tests {
         assert_eq!(
             std::fs::read(guard.path().join("destination")).unwrap(),
             b"created-after-open"
+        );
+    }
+
+    fn make_fifo(path: &std::path::Path) -> bool {
+        std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    /// A FIFO at the journal path must be rejected by inspecting the opened
+    /// object, even when a reader makes the open itself succeed.
+    #[test]
+    fn journal_append_rejects_a_fifo() {
+        let guard = tempfile::tempdir().unwrap();
+        let fifo = guard.path().join("journal.jsonl");
+        if !make_fifo(&fifo) {
+            eprintln!("SKIP: mkfifo is unavailable on this host");
+            return;
+        }
+        // Keep a non-blocking reader open so the append's open() succeeds and
+        // the fstat validation is what rejects the FIFO.
+        let _reader = rustix::fs::openat(
+            rustix::fs::CWD,
+            fifo.as_path(),
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .expect("open FIFO reader");
+        let secure = SecureRoot::open(guard.path()).unwrap();
+
+        let error = secure
+            .append_file(Path::new("journal.jsonl"), b"event")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// A FIFO at the lock path must be rejected: locking a FIFO is not a lock.
+    #[test]
+    fn lock_file_rejects_a_fifo() {
+        let guard = tempfile::tempdir().unwrap();
+        std::fs::create_dir(guard.path().join(".msvc-kit")).unwrap();
+        let fifo = guard.path().join(".msvc-kit").join("installation.lock");
+        if !make_fifo(&fifo) {
+            eprintln!("SKIP: mkfifo is unavailable on this host");
+            return;
+        }
+        let secure = SecureRoot::open(guard.path()).unwrap();
+
+        let error = secure
+            .open_lock_file(&Path::new(".msvc-kit").join("installation.lock"))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn journal_append_rejects_a_directory_and_a_symlink() {
+        let guard = tempfile::tempdir().unwrap();
+        std::fs::create_dir(guard.path().join("journal.jsonl")).unwrap();
+        let outside = guard.path().join("outside.txt");
+        std::fs::write(&outside, b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, guard.path().join("link.jsonl")).unwrap();
+        let secure = SecureRoot::open(guard.path()).unwrap();
+
+        assert!(secure
+            .append_file(Path::new("journal.jsonl"), b"event")
+            .is_err());
+        let error = secure
+            .append_file(Path::new("link.jsonl"), b"event")
+            .unwrap_err();
+        assert!(error.to_string().contains("reparse point"), "{error}");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn append_and_lock_still_work_for_regular_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let guard = tempfile::tempdir().unwrap();
+        let secure = SecureRoot::open(guard.path()).unwrap();
+        secure.append_file(Path::new("journal.jsonl"), b"one\n").unwrap();
+        secure.append_file(Path::new("journal.jsonl"), b"two\n").unwrap();
+        assert_eq!(
+            std::fs::read(guard.path().join("journal.jsonl")).unwrap(),
+            b"one\ntwo\n"
+        );
+        let mode = std::fs::metadata(guard.path().join("journal.jsonl"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o600,
+            0o600,
+            "the journal must be readable/writable by its owner"
+        );
+
+        let lock = secure
+            .open_lock_file(&Path::new(".msvc-kit").join("installation.lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        lock.unlock().unwrap();
+        assert!(guard
+            .path()
+            .join(".msvc-kit")
+            .join("installation.lock")
+            .is_file());
+    }
+
+    #[test]
+    fn journal_append_rejects_a_device_node_when_one_can_be_created() {
+        let guard = tempfile::tempdir().unwrap();
+        let device = guard.path().join("journal.jsonl");
+        let created = std::process::Command::new("mknod")
+            .arg(&device)
+            .args(["c", "1", "3"])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !created {
+            eprintln!("SKIP: creating a device node requires privileges on this host");
+            return;
+        }
+        let secure = SecureRoot::open(guard.path()).unwrap();
+        let error = secure
+            .append_file(Path::new("journal.jsonl"), b"event")
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "unexpected error: {error}"
         );
     }
 }
