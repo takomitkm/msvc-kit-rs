@@ -159,18 +159,28 @@ jobs:
           $projectPath = $report.diagnostic.sample_project_source_mappings[0].source
           if (-not $projectPath) { throw 'symbols report has no verified project source mapping' }
           $normalizedProject = $projectPath -replace '/', '\'
-          $fileLine = [regex]('^\s*' + [regex]::Escape($normalizedProject) + ' \((?:[A-Za-z0-9]+: [0-9A-Fa-f]+|no checksum)\)\s*$')
+          $fileLine = [regex]('^\s*' + [regex]::Escape($normalizedProject) + ' \((?:[A-Za-z0-9-]+: [0-9A-Fa-f]+|no checksum)\)\s*$')
           $evidence = @()
           $matched = $false
           $blockCount = 0
+          $samples = 0
+          # Record a few context triples around the project path so a failed
+          # assertion is diagnosable from the log alone.
           for ($i = 0; $i -lt $lineArray.Count; $i++) {
             if ($blockHeader.IsMatch($lineArray[$i])) { $blockCount++ }
+            if ($samples -lt 5 -and $lineArray[$i].Contains($normalizedProject)) {
+              $samples++
+              $prev = [Math]::Max(0, $i - 1)
+              $evidence += "context $prev: $($lineArray[$prev])"
+              $evidence += "context ${i}: $($lineArray[$i])"
+              if ($i + 1 -lt $lineArray.Count) { $evidence += "context $($i + 1): $($lineArray[$i + 1])" }
+            }
             if ($i + 1 -lt $lineArray.Count -and $fileLine.IsMatch($lineArray[$i]) -and $blockHeader.IsMatch($lineArray[$i + 1])) {
+              if (-not $matched) { $evidence += "match: $($lineArray[$i])"; $evidence += "block: $($lineArray[$i + 1])" }
               $matched = $true
-              $evidence += $lineArray[$i]
-              $evidence += $lineArray[$i + 1]
             }
           }
+          $evidence | Write-Host
           if ($blockCount -lt 1) { throw 'llvm-pdbutil found no source-line blocks' }
           if (-not $matched) {
             throw "llvm-pdbutil Lines dump has no line block for the verified project source: $projectPath"
