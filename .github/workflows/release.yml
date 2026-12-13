@@ -171,7 +171,7 @@ jobs:
             if ($samples -lt 5 -and $lineArray[$i].Contains($normalizedProject)) {
               $samples++
               $prev = [Math]::Max(0, $i - 1)
-              $evidence += "context $prev: $($lineArray[$prev])"
+              $evidence += "context ${prev}: $($lineArray[$prev])"
               $evidence += "context ${i}: $($lineArray[$i])"
               if ($i + 1 -lt $lineArray.Count) { $evidence += "context $($i + 1): $($lineArray[$i + 1])" }
             }
