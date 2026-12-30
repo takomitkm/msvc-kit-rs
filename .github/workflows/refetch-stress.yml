@@ -60,6 +60,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Always run against the exact hardening commit, regardless of which
+          # branch triggered this fork-only harness.
+          ref: test/downloader-refetch-log-hardening
 
       - name: Setup vx
         uses: vx-org/vx@v0.9.42
@@ -256,6 +260,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Always run against the exact hardening commit, regardless of which
+          # branch triggered this fork-only harness.
+          ref: test/downloader-refetch-log-hardening
 
       - name: Setup vx
         uses: vx-org/vx@v0.9.42
