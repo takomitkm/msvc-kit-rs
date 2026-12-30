@@ -1,0 +1,430 @@
+name: Refetch Stress
+
+# Fork-only stress harness. Proves that
+# `downloader::common_tests::a_corrupted_first_transfer_is_refetched_and_succeeds`
+# and the whole `--lib` suite stay green under repeated runs, parallel test load,
+# and a CPU-saturated runner, on both Linux and Windows.
+#
+# The guarded test serves its bodies from a loopback TCP listener opened on an
+# ephemeral port (`std::net::TcpListener::bind("127.0.0.1:0")`), asserts the
+# server saw exactly 2 requests (initial + one refetch), and asserts the exact
+# `tracing` warning unconditionally through a task-scoped subscriber. Both
+# assertions are the kind that could go flaky under load: the request count
+# depends on the retry issuing a fresh request inside progress-based accept
+# deadlines, and the log line must reach the scoped subscriber while other
+# tests hammer the runtime. This workflow is the evidence that neither breaks
+# when the machine is busy; it is not part of the upstream PR.
+#
+# Dispatch-only would never register here: GitHub only surfaces a
+# workflow_dispatch workflow once its file exists on the default branch, and
+# this harness lives on a fork-internal branch. The push trigger below is the
+# real entry point (inputs fall back to their defaults via `||`); the dispatch
+# form works once the file is reachable from the default branch.
+on:
+  push:
+    branches: [ci/refetch-stress]
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Repeat count of the targeted refetch test"
+        required: false
+        default: '30'
+      full-suite-runs:
+        description: "Repeat count of the full --lib suite"
+        required: false
+        default: '5'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep test summaries ANSI-free: the stress loops grep for the plain-text
+  # `test result: ok. 1 passed;` line, and a colorized `ok` would turn every
+  # iteration into a false failure.
+  CARGO_TERM_COLOR: never
+  CARGO_HTTP_TIMEOUT: "600"
+  CARGO_NET_RETRY: "10"
+  CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+  # Single test path, repeated in both loops. Kept in one place per job so the
+  # loops cannot drift apart from each other.
+  TARGET_TEST: downloader::common_tests::a_corrupted_first_transfer_is_refetched_and_succeeds
+
+jobs:
+  stress-linux:
+    name: Refetch Stress (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup vx
+        uses: vx-org/vx@v0.9.42
+        with:
+          version: '0.9.42'
+          # Must stay >= `vx_version` in vx.lock: an older vx cannot parse the
+          # lock, warns, and silently falls back to vx.toml. The action's cache
+          # is restored from a shared prefix, so it would put a stale vx binary
+          # back in place of the pinned one (install.sh skips an existing file).
+          cache: false
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup tools (vx)
+        run: vx setup
+
+      - name: Add Rust components
+        run: vx rustup component add clippy rustfmt
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+
+      # The stress loops below call plain `cargo` (as coverage.yml does), which
+      # resolves to whatever `cargo` is first on PATH. Recorded so a passing or
+      # failing stress run names the toolchain that actually executed it.
+      - name: Record the toolchain under test
+        shell: bash
+        run: |
+          set -uo pipefail
+          command -v cargo
+          cargo --version
+          rustc --version
+
+      - name: Build test binaries
+        shell: bash
+        run: cargo test --lib --all-features --no-run
+
+      - name: Stress the refetch test
+        shell: bash
+        # Inputs arrive via env, never inline into the script text: an inline
+        # ${{ }} value would be interpolated before the numeric validation
+        # below could run.
+        env:
+          N_ITER: ${{ inputs.iterations || '30' }}
+        run: |
+          set -uo pipefail
+
+          N="$N_ITER"
+          case "$N" in
+            ''|*[!0-9]*)
+              echo "::error::iterations input must be a positive integer, got '${N}'"
+              exit 1
+              ;;
+          esac
+          if [ "$N" -lt 1 ]; then
+            echo "::error::iterations input must be >= 1, got '${N}'"
+            exit 1
+          fi
+
+          # Bash arithmetic loop rather than `seq`: seq is an extra external, and
+          # if it were missing the loop body would never run and the step would go
+          # green having stressed nothing.
+          #
+          # Output of each iteration is captured, not streamed: 30 iterations of
+          # full cargo output buries the one run that matters. On failure the
+          # captured text is printed whole before the step exits.
+          for ((i = 1; i <= N; i++)); do
+            if out="$(cargo test --lib --all-features -- --exact "$TARGET_TEST" 2>&1)"; then
+              # Guard against a vacuous green: if TARGET_TEST were mistyped,
+              # `--exact` would match nothing and cargo would still exit 0 on
+              # "0 tests run", so the loop would "pass" having stressed nothing.
+              if ! printf '%s' "$out" | grep -Eq 'ok\. 1 passed;'; then
+                echo "::error::iteration ${i}/${N} did not run exactly one test; check TARGET_TEST"
+                printf '%s\n' "$out"
+                exit 1
+              fi
+              echo "iteration ${i}/${N} ok"
+            else
+              echo "::error::iteration ${i}/${N} of ${TARGET_TEST} failed"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+          done
+
+          echo "single-test stress passed: ${N}/${N} iterations"
+
+      - name: Stress the full lib suite
+        shell: bash
+        env:
+          N_SUITE: ${{ inputs['full-suite-runs'] || '5' }}
+        run: |
+          set -uo pipefail
+
+          # Delivered via env (see step header): a hyphenated input id cannot use
+          # dotted context syntax safely, and inline interpolation would bypass
+          # the numeric validation.
+          N="$N_SUITE"
+          case "$N" in
+            ''|*[!0-9]*)
+              echo "::error::full-suite-runs input must be a positive integer, got '${N}'"
+              exit 1
+              ;;
+          esac
+          if [ "$N" -lt 1 ]; then
+            echo "::error::full-suite-runs input must be >= 1, got '${N}'"
+            exit 1
+          fi
+
+          # One binary, all lib tests, libtest's own thread pool: this is the
+          # parallel-load half of the stress (the refetch test competes with
+          # every other test for threads and for the loopback port space).
+          for ((i = 1; i <= N; i++)); do
+            if out="$(cargo test --lib --all-features 2>&1)"; then
+              echo "suite run ${i}/${N} ok"
+            else
+              echo "::error::full --lib suite run ${i}/${N} failed"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+          done
+
+          echo "full-suite stress passed: ${N}/${N} runs"
+
+      - name: Full lib suite under CPU load
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          LOAD_SECONDS=900
+          workers="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+          # A non-numeric count would turn the loop below into a no-op and hand
+          # back a green "under load" step with no load on it, so it is fatal.
+          case "$workers" in
+            ''|*[!0-9]*)
+              echo "::error::could not determine the CPU count, got '${workers}'"
+              exit 1
+              ;;
+          esac
+          echo "spawning ${workers} busy loops (${LOAD_SECONDS}s cap) to saturate the runner"
+
+          pids=""
+          cleanup() {
+            if [ -n "$pids" ]; then
+              kill $pids 2>/dev/null || true
+              wait $pids 2>/dev/null || true
+            fi
+            echo "load generators stopped"
+          }
+          # EXIT rather than per-branch kills: the test result must survive the
+          # cleanup, and the loops must die whether the test passed or not.
+          trap cleanup EXIT INT TERM
+
+          # Self-bounded subshells instead of `timeout 900 sh -c ... &`: killing a
+          # `timeout` wrapper can leave its child running, whereas these exit on
+          # their own after LOAD_SECONDS even if the kill below never lands.
+          for ((w = 1; w <= workers; w++)); do
+            (
+              end=$((SECONDS + LOAD_SECONDS))
+              while :; do
+                [ "$SECONDS" -lt "$end" ] || exit 0
+              done
+            ) &
+            pids="${pids} $!"
+          done
+
+          set +e
+          out="$(cargo test --lib --all-features 2>&1)"
+          status=$?
+          set -e
+
+          printf '%s\n' "$out"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::load-soaked --lib suite failed (exit ${status})"
+            exit "$status"
+          fi
+          echo "load-soaked run passed with ${workers} busy loops competing for CPU"
+
+      - name: Check formatting
+        shell: bash
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+  stress-windows:
+    name: Refetch Stress (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup vx
+        uses: vx-org/vx@v0.9.42
+        with:
+          version: '0.9.42'
+          # Must stay >= `vx_version` in vx.lock: an older vx cannot parse the
+          # lock, warns, and silently falls back to vx.toml. The action's cache
+          # is restored from a shared prefix, so it would put a stale vx binary
+          # back in place of the pinned one (install.sh skips an existing file).
+          cache: false
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup tools (vx)
+        run: vx setup
+
+      - name: Add Rust components
+        run: vx rustup component add clippy rustfmt
+
+      - name: Setup MSVC Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Fix MSVC linker (remove Git's link.exe)
+        run: Remove-Item 'C:\Program Files\Git\usr\bin\link.exe' -Force -ErrorAction SilentlyContinue
+        shell: pwsh
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+
+      # Every command below runs under `shell: bash` on purpose, unlike
+      # pr-checks.yml which uses the pwsh default. The stress loops depend on
+      # bash job control, `$?`, and `if ! out=$(...)`, and pinning the shell
+      # means a pwsh-vs-bash parsing difference cannot quietly change what the
+      # harness measures. The one exception is the link.exe step above, which is
+      # a PowerShell cmdlet copied verbatim from pr-checks.yml.
+      - name: Record the toolchain under test
+        shell: bash
+        run: |
+          set -uo pipefail
+          command -v cargo
+          cargo --version
+          rustc --version
+
+      - name: Build test binaries
+        shell: bash
+        run: cargo test --lib --all-features --no-run
+
+      - name: Stress the refetch test
+        shell: bash
+        env:
+          N_ITER: ${{ inputs.iterations || '30' }}
+        run: |
+          set -uo pipefail
+
+          N="$N_ITER"
+          case "$N" in
+            ''|*[!0-9]*)
+              echo "::error::iterations input must be a positive integer, got '${N}'"
+              exit 1
+              ;;
+          esac
+          if [ "$N" -lt 1 ]; then
+            echo "::error::iterations input must be >= 1, got '${N}'"
+            exit 1
+          fi
+
+          # Same arithmetic-loop form as the Linux job: `seq` is an extra external
+          # and a missing seq would leave the loop body unrun yet the step green.
+          for ((i = 1; i <= N; i++)); do
+            if out="$(cargo test --lib --all-features -- --exact "$TARGET_TEST" 2>&1)"; then
+              # Guard against a vacuous green: if TARGET_TEST were mistyped,
+              # `--exact` would match nothing and cargo would still exit 0 on
+              # "0 tests run", so the loop would "pass" having stressed nothing.
+              if ! printf '%s' "$out" | grep -Eq 'ok\. 1 passed;'; then
+                echo "::error::iteration ${i}/${N} did not run exactly one test; check TARGET_TEST"
+                printf '%s\n' "$out"
+                exit 1
+              fi
+              echo "iteration ${i}/${N} ok"
+            else
+              echo "::error::iteration ${i}/${N} of ${TARGET_TEST} failed"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+          done
+
+          echo "single-test stress passed: ${N}/${N} iterations"
+
+      - name: Stress the full lib suite
+        shell: bash
+        env:
+          N_SUITE: ${{ inputs['full-suite-runs'] || '5' }}
+        run: |
+          set -uo pipefail
+
+          # See the linux job: inputs come via env so validation runs before use.
+          N="$N_SUITE"
+          case "$N" in
+            ''|*[!0-9]*)
+              echo "::error::full-suite-runs input must be a positive integer, got '${N}'"
+              exit 1
+              ;;
+          esac
+          if [ "$N" -lt 1 ]; then
+            echo "::error::full-suite-runs input must be >= 1, got '${N}'"
+            exit 1
+          fi
+
+          for ((i = 1; i <= N; i++)); do
+            if out="$(cargo test --lib --all-features 2>&1)"; then
+              echo "suite run ${i}/${N} ok"
+            else
+              echo "::error::full --lib suite run ${i}/${N} failed"
+              printf '%s\n' "$out"
+              exit 1
+            fi
+          done
+
+          echo "full-suite stress passed: ${N}/${N} runs"
+
+      - name: Full lib suite under CPU load
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          LOAD_SECONDS=900
+          workers="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true)"
+          # A non-numeric count would turn the loop below into a no-op and hand
+          # back a green "under load" step with no load on it, so it is fatal.
+          case "$workers" in
+            ''|*[!0-9]*)
+              echo "::error::could not determine the CPU count, got '${workers}'"
+              exit 1
+              ;;
+          esac
+          echo "spawning ${workers} busy loops (${LOAD_SECONDS}s cap) to saturate the runner"
+
+          pids=""
+          cleanup() {
+            if [ -n "$pids" ]; then
+              kill $pids 2>/dev/null || true
+              wait $pids 2>/dev/null || true
+            fi
+            echo "load generators stopped"
+          }
+          trap cleanup EXIT INT TERM
+
+          # Self-bounded subshells instead of `timeout 900 sh -c ... &`: killing a
+          # `timeout` wrapper can leave its child running, whereas these exit on
+          # their own after LOAD_SECONDS even if the kill below never lands.
+          for ((w = 1; w <= workers; w++)); do
+            (
+              end=$((SECONDS + LOAD_SECONDS))
+              while :; do
+                [ "$SECONDS" -lt "$end" ] || exit 0
+              done
+            ) &
+            pids="${pids} $!"
+          done
+
+          set +e
+          out="$(cargo test --lib --all-features 2>&1)"
+          status=$?
+          set -e
+
+          printf '%s\n' "$out"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::load-soaked --lib suite failed (exit ${status})"
+            exit "$status"
+          fi
+          echo "load-soaked run passed with ${workers} busy loops competing for CPU"
+
+      - name: Check formatting
+        shell: bash
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --all-targets --all-features -- -D warnings
